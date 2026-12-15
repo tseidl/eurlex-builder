@@ -28,11 +28,12 @@ def export_tables(
     with TemporaryDirectory(dir=out) as folder:
         stage = Path(folder)
         for table in tables:
-            result = conn.execute(f"SELECT * FROM {table}")
+            # DuckDB 2 copies rows when converting a DB-API result to Arrow.
+            result = conn.sql(f"SELECT * FROM {table}")
             if hasattr(result, "to_arrow_reader"):
                 reader = result.to_arrow_reader(_BATCH_ROWS)
             else:  # DuckDB before 1.5
-                reader = result.fetch_record_batch(_BATCH_ROWS)
+                reader = result.record_batch(_BATCH_ROWS)
 
             with ExitStack() as stack:
                 stack.enter_context(reader)

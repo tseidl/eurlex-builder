@@ -19,7 +19,7 @@ def test_batched_export_preserves_schema_values_and_empty_tables(store, tmp_path
     store.conn.execute("UPDATE works SET enriched_at = '2020-05-01 01:02:03.456789', is_in_force = true")
     store.export(str(tmp_path), ["parquet", "csv"])
     for table in export.TABLES:
-        expected = store.conn.execute(f"SELECT * FROM {table}").pl()
+        expected = store.conn.table(table).pl()
         actual = pl.read_parquet(tmp_path / f"{table}.parquet")
         assert expected.equals(actual)
         assert expected.schema == actual.schema
