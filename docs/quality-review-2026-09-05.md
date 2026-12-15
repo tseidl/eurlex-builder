@@ -220,9 +220,9 @@ including the configured mypy check, tests, and builds. Both 0.2.0 distribution
 artifacts also pass `twine check`. The local NumPy-stub issue did not reproduce
 in the supported-version CI environments.
 
-The paper data remain frozen. These output-affecting changes are prepared as
-version 0.2.0 under the project's versioning policy; publication status is
-maintained in [project-state.md](../project-state.md). Multipart
+The paper data remain frozen. These changes were published in
+[release 0.2.0](https://github.com/tseidl/eurlex-builder/releases/tag/v0.2.0).
+Multipart
 fetching, broader COM/PC/SC template coverage, exact source caching, and an
 explicit export command remain separate future work. There was no new live PDF
 or translation-model validation.

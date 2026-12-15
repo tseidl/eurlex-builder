@@ -15,7 +15,13 @@ from urllib.parse import quote
 import duckdb
 from lxml import etree
 
-from eurlex_builder.extractors.html import _iter_visible_text, _walk_article_body
+from eurlex_builder.extractors.html import (
+    _ARTICLE_ID,
+    _PARAGRAPH_ID,
+    _anchor_number,
+    _iter_visible_text,
+    _walk_article_body,
+)
 from eurlex_builder.html_parser import parse_html
 from eurlex_builder.sources.cellar import (
     CELLAR_RESOURCE_BASE,
@@ -57,8 +63,6 @@ _LANGUAGE_CODES = {
     **{value: key for key, value in LANGUAGES.items()},
     **{key: key for key in LANGUAGES},
 }
-_ARTICLE_ID = re.compile(r"art(?:_(\d+[a-z]*))?\Z")
-_PARAGRAPH_ID = re.compile(r"(\d+[a-z]*)\.(\d+[a-z]*)\Z")
 _CONSOLIDATED_REFERENCE = re.compile(
     r"(0\d{4}[A-Z]\d{4})\s*[—–-]\s*([A-Z]{2})\s*[—–-]\s*(\d{2}\.\d{2}\.\d{4})"
 )
@@ -200,11 +204,6 @@ def _verify_language(tree, celex_id: str, language: str, content_language: str) 
         )
 
 
-def _number(value: str) -> str:
-    """Normalise numerical padding without discarding amendment suffixes."""
-    return value.lstrip("0") or "0"
-
-
 def _remove_with_tail(element) -> None:
     """Remove an anchored paragraph while retaining following unanchored text."""
     parent = element.getparent()
@@ -252,7 +251,7 @@ def extract_official_units(
     for article in articles:
         identifier = article.get("id")
         number = (
-            _number(identifier.removeprefix("art_")) if identifier != "art" else "sole"
+            _anchor_number(identifier.removeprefix("art_")) if identifier != "art" else "sole"
         )
         if any(parent in articles for parent in article.iterancestors()):
             # Replacement law remains inside the enclosing amending article.
@@ -295,7 +294,7 @@ def extract_official_units(
         for paragraph in paragraphs:
             match = _PARAGRAPH_ID.fullmatch(paragraph.get("id"))
             assert match is not None
-            if _number(match[1]) != ("1" if number == "sole" else number):
+            if _anchor_number(match[1]) != ("1" if number == "sole" else number):
                 raise UnsupportedHtml(
                     f"Paragraph {paragraph.get('id')} disagrees with its parent {identifier}."
                 )
@@ -304,7 +303,7 @@ def extract_official_units(
                 raise UnsupportedHtml(
                     f"Paragraph {paragraph.get('id')} has no extractable text."
                 )
-            candidates.append((paragraph, "paragraph", _number(match[2]), text, False))
+            candidates.append((paragraph, "paragraph", _anchor_number(match[2]), text, False))
         for element, unit_type, paragraph_num, text, unanchored in candidates:
             source_id = element.get("id")
             if source_id in seen:

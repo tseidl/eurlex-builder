@@ -24,6 +24,14 @@ from __future__ import annotations
 
 import re
 
+from eurlex_builder.utils import OJ_CITATION, strip_oj_notes
+
+# In all-capitals texts, an uppercase continuation can introduce operative
+# prose, but "ARTICLE 2 ( 2 ) OF REGULATION ..." is still a reference.
+_ARTICLE_REFERENCE = re.compile(
+    r"(?:\(\s*[a-z0-9]+\s*\)\s*)*(?:of|thereof)\b", re.IGNORECASE,
+)
+
 # Newline-anchored marker: paragraph break before the digit.
 # Strict — used first, for clean structural extraction.
 # Allows optional whitespace between the digit and period (handles the
@@ -37,6 +45,32 @@ _PARA_MARKER_STRICT = re.compile(
 _PARA_MARKER_LENIENT = re.compile(
     r"(?:^|\n|(?<=[.!?:;])\s+)(\d+[a-z]?)\s*\.\s+(?=\S)"
 )
+
+_OJ_INLINE = re.compile(OJ_CITATION)
+_DATE_YEAR = re.compile(
+    r"\b(?:January|February|March|April|May|June|July|August|September|October|"
+    r"November|December)\s+((?:19|20)\d{2})\s*\.", re.IGNORECASE,
+)
+
+
+def remove_article_notes(parts: list[str]) -> list[str]:
+    """Keep both sides of page breaks containing numbered OJ footnotes."""
+    cleaned: list[str] = []
+    interrupted = False
+    for part in parts:
+        original = part
+        part = strip_oj_notes(part)
+        if not part:
+            continue
+        if interrupted and part[0].isalpha():
+            cleaned[-1] += " " + part
+        else:
+            cleaned.append(part)
+        # A page break in mid-sentence does not start a subparagraph even
+        # when the next word is capitalised ("of the / Member State").
+        interrupted = part[-1].isalpha() and original.endswith(".") and part != original
+    return cleaned
+
 
 # Lettered point marker: "(a) ", "(b) ", "(aa) " ... ONLY anchored to
 # start-of-line. Inline cross-references like "point (f) of paragraph 1" must
@@ -58,7 +92,8 @@ _AMENDING_TITLE = re.compile(
 # (deletion, renumbering, cross-ref change). Substantive replacements contain
 # a quoted block (colon followed by «...», '...', or "...").
 _REPLACEMENT_INTRO = re.compile(
-    r":\s*[‘“«„\"'‹]"
+    # Some OJ templates repeat the outer marker before quoted law (17.‘2. ...).
+    r":\s*(?:[‘“«„\"'‹]|\d+\.\s*‘(?=\d+\.))"
 )
 
 # Quoted-block detection: EU amending acts express substantive replacements as
@@ -223,6 +258,24 @@ def _normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _numbered_definitions(text: str, protected: list[tuple[int, int]]) -> list[tuple[int, int, str]]:
+    """Keep nested lettered lists with their own numbered definition."""
+    if "definitions" not in text[:300]:
+        return []
+    markers = list(re.finditer(r"(?m)^(?:- +)?\( *(\d{1,3}) *\)\s+", text))
+    if len(markers) < 3 or not re.search(
+        r"\b[Ff]ollowing definitions shall\s+apply *:\s*$", text[:markers[0].start()],
+    ):
+        return []
+    if any(
+        m[1] != str(n) or not text.startswith(("'", "‘"), m.end())
+        or _is_in_quoted_region(m.start(), protected)
+        for n, m in enumerate(markers, 1)
+    ):
+        return []
+    return [(m.start(), m.end(), m[1]) for m in markers]
+
+
 def _detect_paragraph_markers(structured_text: str) -> list[tuple[int, int, str]]:
     """Find numbered paragraph markers. Returns list of (start, end, marker).
 
@@ -236,32 +289,52 @@ def _detect_paragraph_markers(structured_text: str) -> list[tuple[int, int, str]
     set that disagrees with strict from overriding it; lenient is allowed only
     to add siblings that strict missed because they were on the same line.
     """
-    quoted = _find_quoted_regions(structured_text)
+    protected = _find_quoted_regions(structured_text)
+    protected.extend(m.span() for m in _OJ_INLINE.finditer(structured_text))
+    protected.extend(m.span(1) for m in _DATE_YEAR.finditer(structured_text))
     strict = [
         (m.start(), m.end(), m.group(1))
         for m in _PARA_MARKER_STRICT.finditer(structured_text)
-        if not _is_in_quoted_region(m.start(), quoted)
+        if not _is_in_quoted_region(m.start(1), protected)
     ]
     if not strict:
-        # No real paragraph structure detected; do not fall back to lenient.
-        return strict
+        return _numbered_definitions(structured_text, protected)
 
     lenient = [
         (m.start(), m.end(), m.group(1))
         for m in _PARA_MARKER_LENIENT.finditer(structured_text)
-        if not _is_in_quoted_region(m.start(), quoted)
+        if not _is_in_quoted_region(m.start(1), protected)
     ]
     if len(lenient) <= len(strict):
         return strict
 
-    # Lenient may add siblings, but every strict marker must be present in
-    # lenient (positions match). This is the normal case since lenient's
-    # anchor is a superset of strict's.
+    # A number after punctuation can be a page reference. Allow inferred
+    # siblings only in sequence, without consuming the next anchored number.
     strict_positions = {pos for pos, _, _ in strict}
     lenient_positions = {pos for pos, _, _ in lenient}
-    if strict_positions.issubset(lenient_positions):
-        return lenient
-    return strict
+    if not strict_positions.issubset(lenient_positions):
+        return strict
+
+    def key(label: str) -> tuple[int, str]:
+        digits = label[:-1] if label[-1].isalpha() else label
+        # A long run of digits in a table is not a paragraph number.
+        return int(digits) if len(digits) <= 4 else 10000, label[len(digits):]
+
+    accepted: list[tuple[int, int, str]] = []
+    anchored = 0
+    for marker in lenient:
+        if marker[0] in strict_positions:
+            accepted.append(marker)
+            anchored += 1
+            continue
+        previous = key(accepted[-1][2]) if accepted else (0, "")
+        current = key(marker[2])
+        if not (previous < current and current[0] <= previous[0] + 1):
+            continue
+        if anchored < len(strict) and current >= key(strict[anchored][2]):
+            continue
+        accepted.append(marker)
+    return accepted
 
 
 def _split_paragraph_into_points(
@@ -442,6 +515,7 @@ def split_article(
     title: str | None,
     granularity: str = "article",
     split_unnumbered_subparagraphs: bool = False,
+    paragraph_markers: list[tuple[int, int, str]] | None = None,
 ) -> list[dict]:
     """Split an article body into text_units according to granularity.
 
@@ -464,7 +538,11 @@ def split_article(
     # Structured text with newlines preserves element boundaries for the regex.
     structured = "\n".join(p.strip() for p in parts)
 
-    markers = _detect_paragraph_markers(structured)
+    markers = (
+        paragraph_markers
+        if paragraph_markers is not None
+        else _detect_paragraph_markers(structured)
+    )
     if not markers:
         # No paragraph structure detected.  At point granularity, the article
         # may still contain (a)/(b)/... points directly (no numbered paragraph

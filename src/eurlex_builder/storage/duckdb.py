@@ -8,7 +8,7 @@ import logging
 import platform
 import subprocess
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -21,6 +21,7 @@ from eurlex_builder.constants import (
     TEXT_UNIT_IDENTITY_COLUMNS,
     ensure_enrichment_checkpoint,
 )
+from eurlex_builder.errors import SelectionError
 
 logger = logging.getLogger("eurlex_builder")
 
@@ -77,6 +78,11 @@ CREATE TABLE IF NOT EXISTS _checkpoint (
     timestamp TIMESTAMP DEFAULT current_timestamp
 );
 
+CREATE TABLE IF NOT EXISTS _extraction_settings (
+    celex_id VARCHAR PRIMARY KEY,
+    settings_json VARCHAR NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS dataset_runs (
     run_id VARCHAR PRIMARY KEY,
     started_at TIMESTAMP DEFAULT current_timestamp,
@@ -119,6 +125,21 @@ def _source_state() -> tuple[str | None, bool | None]:
     return revision.stdout.strip(), dirty
 
 
+def checkpoint_summary(conn: duckdb.DuckDBPyConnection) -> dict:
+    """Read checkpoint counts and failed details without initializing the store."""
+    processed_row = conn.execute(
+        "SELECT COUNT(*) FROM _checkpoint WHERE status = 'processed'"
+    ).fetchone()
+    failed_rows = conn.execute(
+        "SELECT celex_id, error FROM _checkpoint WHERE status = 'failed'"
+    ).fetchall()
+    return {
+        "processed": processed_row[0] if processed_row else 0,
+        "failed": len(failed_rows),
+        "failed_details": dict(failed_rows),
+    }
+
+
 class DuckDBStore:
     """Working store and checkpoint using DuckDB.
 
@@ -128,6 +149,7 @@ class DuckDBStore:
     def __init__(self, db_path: str):
         self.db_path = db_path
         self.conn = duckdb.connect(db_path)
+        self._in_transaction = False
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -211,20 +233,83 @@ class DuckDBStore:
                 )
 
     @contextmanager
-    def _transaction(self):
+    def _transaction(self) -> Iterator[None]:
         """BEGIN/COMMIT with rollback on error, never masking the original
         exception (a fatal error may have already aborted the transaction,
         in which case ROLLBACK itself raises)."""
+        # The standalone save methods can also join a document-wide transaction.
+        if self._in_transaction:
+            yield
+            return
         self.conn.execute("BEGIN TRANSACTION")
+        self._in_transaction = True
         try:
             yield
             self.conn.execute("COMMIT")
-        except Exception:
+        except BaseException:
             try:
                 self.conn.execute("ROLLBACK")
             except Exception:
                 logger.debug("Rollback failed — transaction already aborted")
             raise
+        finally:
+            self._in_transaction = False
+
+    def check_extraction_settings(self, settings: str, replacing: set[str]) -> set[str]:
+        """Check retained works and identify replacements required for a consistent export."""
+        rows = self.conn.execute(
+            """SELECT celex_id, settings_json IS NULL
+               FROM works LEFT JOIN _extraction_settings USING (celex_id)
+               WHERE settings_json IS DISTINCT FROM ?""",
+            [settings],
+        ).fetchall()
+        unknown = 0
+        required: set[str] = set()
+        for celex_id, legacy in rows:
+            if celex_id in replacing:
+                if not legacy:
+                    required.add(celex_id)
+                continue
+            if legacy:
+                unknown += 1
+                continue
+            raise SelectionError(
+                f"Stored extraction settings differ for {celex_id}. Exports include "
+                "all works. Use the original settings, use --fresh with all affected "
+                "documents selected, or choose a new output_directory."
+            )
+        if unknown:
+            logger.warning(
+                "Cannot verify extraction settings for %d existing work(s) without "
+                "per-work settings. Use --fresh or a new output_directory for a "
+                "consistent rebuild.", unknown,
+            )
+        return required
+
+    @contextmanager
+    def document_transaction(
+        self, celex_id: str, *, fetched: bool, settings: str,
+    ) -> Iterator[None]:
+        """Commit a document, its extraction settings and checkpoint together."""
+        with self._transaction():
+            if not fetched and self.conn.execute(
+                """SELECT 1 FROM works WHERE celex_id = ? AND (
+                       content_source IS NOT NULL OR full_text IS NOT NULL
+                       OR full_text_original IS NOT NULL OR full_text_html IS NOT NULL
+                       OR EXISTS (SELECT 1 FROM text_units WHERE celex_id = ?)
+                   )""", [celex_id, celex_id],
+            ).fetchone():
+                raise RuntimeError(
+                    f"Content unavailable for {celex_id} on re-fetch. "
+                    "Preserved previous extraction for retry."
+                )
+            yield
+            # A fresh reset or a failed re-fetch removes the processed checkpoint
+            # but leaves the old work and its extraction settings intact.
+            self.conn.execute(
+                "INSERT OR REPLACE INTO _extraction_settings VALUES (?, ?)",
+                [celex_id, settings],
+            )
 
     # --- Store protocol ---
 
@@ -528,18 +613,7 @@ class DuckDBStore:
 
     def get_summary(self) -> dict:
         """Return checkpoint summary with counts and failed details."""
-        processed_row = self.conn.execute(
-            "SELECT COUNT(*) FROM _checkpoint WHERE status = 'processed'"
-        ).fetchone()
-        processed = processed_row[0] if processed_row else 0
-        failed_rows = self.conn.execute(
-            "SELECT celex_id, error FROM _checkpoint WHERE status = 'failed'"
-        ).fetchall()
-        return {
-            "processed": processed,
-            "failed": len(failed_rows),
-            "failed_details": {row[0]: row[1] for row in failed_rows},
-        }
+        return checkpoint_summary(self.conn)
 
     def reset_failed(self) -> int:
         """Remove failed entries from checkpoint so they can be retried. Returns count removed."""

@@ -1,7 +1,7 @@
 # PDF language regression fixtures
 
-These are public EUR-Lex source texts downloaded on 16 September 2026, not
-repaired dataset rows. URLs, PDF/text SHA-256 hashes, and excerpt boundaries
+These are public EUR-Lex source texts downloaded on 16 September 2026
+unless otherwise indicated. URLs, PDF/text SHA-256 hashes, and excerpt boundaries
 are recorded in `provenance.json` or the individual JSON fixtures. Extraction uses the package's unchanged
 PyMuPDF text-layer helper, preserving its line and column order.
 
@@ -25,10 +25,24 @@ PyMuPDF text-layer helper, preserving its line and column order.
   flags=TEXTFLAGS_TEXT)`; unused fields were omitted. These cover all six GDPR
   first pages, Italian/Dutch footnotes split across blocks, a large footnote
   band in `32019R2088`, detached anchors in `32010R1095`, and the Spanish 1982
-  and English 1983 column layouts. Tests replay the saved page API; the 1983
-  page is a negative case that must remain unreordered. The final record is
+  and English 1983 column layouts. Tests replay the saved page API. The 1983
+  page checks a continuation at the top of the right column and guards
+  against reordering ambiguous variants. The final record is
   page 2 of `32014L0065`, read with PyMuPDF 1.28.2, covering slightly overlapping
   glyph boxes in a split footnote group.
+- `english-columns.json` contains page 1 of 31962R0017 and page 8 of
+  31995L0046, downloaded on 14 December 2026. Each record includes the URL,
+  PDF hash, raw page text and PyMuPDF geometry in the same format as the
+  preamble fixtures. The 1995 record also includes Docling's default
+  page Markdown. Tests cover a split unnumbered recital and separate
+  two-column passages above and below a full-width chapter heading.
+- `legacy-columns.json` contains English OCR text and line boxes from
+  31987L0601 (pages 1–5), 31991L0629 (pages 1–3) and 31992R2913
+  (pages 1, 3, 15, 37 and 50). Each line stores the four bounding-box
+  coordinates rounded to two decimal places followed by its text, in
+  PyMuPDF 1.27.2.3 stream order. The tests use a uniform synthetic font
+  size. Page numbers in the test metadata count only the pages replayed.
+  Each entry includes the official PDF URL and SHA-256.
 - `gdpr-displaced-headings.json`: exact article 73–77 excerpts from four public
   GDPR PDFs and their successful Docling 2.107.0 conversions. Each record retains
   the URL, source PDF hash and complete Docling Markdown hash. The French,

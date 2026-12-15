@@ -62,21 +62,44 @@ def _translated_parse_is_better(
     include_articles: bool = True,
     include_annexes: bool = True,
 ) -> bool:
-    """Require improvement in requested structures without a regression."""
-    source_recitals, source_articles, source_annexes = _structure_profile(source_units)
-    translated_recitals, translated_articles, translated_annexes = _structure_profile(
-        translated_units
-    )
-    comparisons = []
-    if include_recitals:
-        comparisons.append((translated_recitals, source_recitals))
-    if include_articles:
-        comparisons.append((translated_articles, source_articles))
-    if include_annexes:
-        comparisons.append((translated_annexes, source_annexes))
-    return bool(comparisons) and all(new >= old for new, old in comparisons) and any(
-        new > old for new, old in comparisons
-    )
+    """Require new identifiers while retaining known ones in source order."""
+    improved = False
+    for kind, requested in (
+        ("recital", include_recitals), ("article", include_articles),
+        ("annex", include_annexes),
+    ):
+        if not requested:
+            continue
+        before, source = _structure_groups(source_units, kind)
+        after, translated = _structure_groups(translated_units, kind)
+        if [key for key in after if key in source] != before:
+            return False
+        if kind != "article" and any(len(translated[k]) < len(source[k]) for k in before):
+            return False
+        if any(
+            "text" in unit and not (unit["text"] or "").strip()
+            for group in translated.values() for unit in group
+        ):
+            return False
+        if kind == "article":
+            for key in before:
+                if not _subdivisions(source[key]) <= _subdivisions(translated[key]):
+                    return False
+        if len(after) > len(before):
+            if kind == "article" and not _article_sequence_is_credible(translated_units):
+                return False
+            if kind == "recital" and not _recital_sequence_is_credible(translated_units):
+                return False
+            improved = True
+    return improved
+
+
+def _subdivisions(units: list[dict]) -> set[tuple]:
+    fields = ("paragraph_num", "subparagraph_num", "point_letter")
+    return {
+        tuple(u.get(field) for field in fields)
+        for u in units if any(u.get(field) is not None for field in fields)
+    }
 
 
 def _recital_sequence_is_credible(units: list[dict]) -> bool:
@@ -120,7 +143,7 @@ def _article_sequence_is_credible(units: list[dict]) -> bool:
         base = int(match.group())
         if base not in bases:
             bases.append(base)
-    return bases == list(range(1, bases[-1] + 1))
+    return bases == list(range(1, len(bases) + 1))
 
 
 def _group_has_substantive_content(units: list[dict]) -> bool:
@@ -317,11 +340,15 @@ class Pipeline:
     def run(
         self,
         *,
-        resume: bool = False,
+        resume: bool | None = None,
         retry_failed: bool = False,
         limit: int | None = None,
     ) -> RunResult:
-        """Run the pipeline."""
+        """Run the pipeline. An omitted resume flag means fresh unless retrying."""
+        if resume is None:
+            resume = retry_failed
+        if retry_failed and not resume:
+            raise ValueError("retry_failed cannot be combined with a fresh run")
         if limit is not None and limit < 1:
             raise ValueError("limit must be at least 1")
         if limit is not None and not resume:
@@ -340,7 +367,6 @@ class Pipeline:
             return self._run_impl(
                 run_id=run_id,
                 resume=resume,
-                retry_failed=retry_failed,
                 limit=limit,
             )
         except BaseException:
@@ -362,7 +388,6 @@ class Pipeline:
         *,
         run_id: str,
         resume: bool,
-        retry_failed: bool,
         limit: int | None = None,
     ) -> RunResult:
         logger.info(f"eurlex-builder v{__version__} — {self.config.metadata.project_name}")
@@ -371,18 +396,9 @@ class Pipeline:
         self._selected_ids = set(celex_ids)
         logger.info(f"Found {len(celex_ids)} documents to process.")
 
-        if retry_failed:
-            reset_count = self.checkpoint.reset_failed()
-            if reset_count:
-                logger.info(f"Reset {reset_count} failed document(s) for retry.")
-            resume = True
-
-        if not resume:
-            reset_count = self.checkpoint.reset_ids(celex_ids)
-            logger.info(
-                "Fresh rebuild cleared %d selected checkpoint(s).", reset_count
-            )
-        else:
+        if resume:
+            # Only successful checkpoints are skipped. Keep failure details
+            # until a new attempt actually replaces them, even on --retry-failed.
             already_done = self.store.get_processed_ids()
             celex_ids = [celex_id for celex_id in celex_ids if celex_id not in already_done]
             logger.info(f"Resuming — {len(celex_ids)} remaining after skipping processed.")
@@ -393,6 +409,20 @@ class Pipeline:
                 limit, len(celex_ids),
             )
             celex_ids = celex_ids[:limit]
+
+        from eurlex_builder.storage.duckdb import DuckDBStore
+
+        required: set[str] = set()
+        if isinstance(self.store, DuckDBStore):
+            required = self.store.check_extraction_settings(
+                self._extraction_settings(), set(celex_ids),
+            )
+
+        if not resume:
+            reset_count = self.checkpoint.reset_ids(celex_ids)
+            logger.info(
+                "Fresh rebuild cleared %d selected checkpoint(s).", reset_count
+            )
 
         outcome = RunResult()
         try:
@@ -430,11 +460,19 @@ class Pipeline:
         run_status = "complete_with_failures" if outcome.failed else "complete"
         self.store.finish_run(run_id, run_status)
 
-        logger.info("Exporting results...")
-        self.store.export(
-            self.config.output.output_directory,
-            self.config.output.formats,
-        )
+        incompatible = required.intersection(summary.get("failed_details", {}))
+        if incompatible:
+            logger.error(
+                "Skipped export because %d failed replacement(s) still use different "
+                "extraction settings. Existing files are unchanged. Resume to retry.",
+                len(incompatible),
+            )
+        else:
+            logger.info("Exporting results...")
+            self.store.export(
+                self.config.output.output_directory,
+                self.config.output.formats,
+            )
 
         logger.info(
             f"Done. Processed this run: {outcome.processed}, Failed: {outcome.failed}"
@@ -462,7 +500,6 @@ class Pipeline:
         for celex_id in tqdm(celex_ids, desc="Processing documents"):
             try:
                 self._process_one(celex_id)
-                self.checkpoint.mark_processed(celex_id)
                 processed += 1
             except DoclingStartupError as exc:
                 if exc.fatal:
@@ -530,8 +567,7 @@ class Pipeline:
                             result = future.result()
                             # DB writes stay in the main thread. Empty units
                             # clear stale extraction rows only after a fetch.
-                            self._persist_result(celex_id, result)
-                            self.checkpoint.mark_processed(celex_id)
+                            self._commit_result(celex_id, result)
                             processed += 1
                         except DoclingStartupError as exc:
                             if exc.fatal:
@@ -652,7 +688,35 @@ class Pipeline:
         extracted units.
         """
         result = self._fetch_and_extract(celex_id, self.source)
-        self._persist_result(celex_id, result)
+        self._commit_result(celex_id, result)
+
+    def _extraction_settings(self) -> str:
+        """Exclude selection, scheduling and post-processing from resume checks."""
+        import json
+
+        proc = self.config.processing
+        settings = proc.text_extraction.model_dump()
+        if proc.text_extraction.include_recitals:
+            settings["fetch_original_recitals_for_consolidated"] = (
+                proc.fetch_original_recitals_for_consolidated
+            )
+        return json.dumps(settings, sort_keys=True, separators=(",", ":"))
+
+    def _commit_result(self, celex_id: str, result: dict) -> None:
+        from eurlex_builder.storage.duckdb import DuckDBStore
+
+        if isinstance(self.store, DuckDBStore):
+            with self.store.document_transaction(
+                celex_id, fetched=result["fetched"], settings=self._extraction_settings(),
+            ):
+                self._persist_result(celex_id, result)
+                if self.store is self.checkpoint:
+                    self.checkpoint.mark_processed(celex_id)
+                    return
+        else:
+            self._persist_result(celex_id, result)
+        if self.checkpoint is not None:
+            self.checkpoint.mark_processed(celex_id)
 
     def _persist_result(self, celex_id: str, result: dict) -> None:
         """Persist one successfully fetched result in dependency order."""
@@ -842,7 +906,9 @@ class Pipeline:
                 and proc.fetch_original_recitals_for_consolidated
                 and text_cfg.include_recitals
             ):
-                original_units = self._fetch_original_recitals_with_source(celex_id, source)
+                original_units = self._fetch_original_recitals_with_source(
+                    celex_id, source, language=language,
+                )
                 units = self._merge_original_recitals(units, original_units)
 
         # Paragraph extraction for communications, proposals, and staff
@@ -1053,7 +1119,7 @@ class Pipeline:
         return None
 
     def _fetch_original_recitals_with_source(
-        self, consolidated_celex: str, source
+        self, consolidated_celex: str, source, *, language: str = "eng",
     ) -> list[dict]:
         """Fetch recitals from the original act for a consolidated text."""
         original_celex = convert_consolidated_to_original(consolidated_celex)
@@ -1076,13 +1142,21 @@ class Pipeline:
             )
             return []
 
-        raw, _, _ = fetch_result
+        raw, _, original_language = fetch_result
+        if original_language != language:
+            logger.warning(
+                "Original act %s is in %s, consolidation %s is in %s. "
+                "Keeping consolidated recitals.", original_celex, original_language,
+                consolidated_celex, language,
+            )
+            return []
         for extractor in self.extractors:
             if extractor.can_handle(raw):
                 try:
                     extracted = extractor.extract(
-                        consolidated_celex,
+                        original_celex,
                         raw,
+                        language=original_language,
                         include_recitals=True,
                         include_articles=False,
                         include_annexes=False,
@@ -1164,40 +1238,39 @@ class Pipeline:
             return
         try:
             rows = self.store.conn.execute("""
-                SELECT
-                    w.celex_id, w.document_type, w.content_source, w.full_text,
-                    COUNT(CASE WHEN tu.type != 'body' THEN 1 END) as structured_units,
-                    COUNT(CASE WHEN tu.type = 'body' THEN 1 END) as body_units
-                FROM works w
-                LEFT JOIN text_units tu ON w.celex_id = tu.celex_id
-                GROUP BY w.celex_id, w.document_type, w.content_source, w.full_text
-            """).fetchall()
+                WITH units AS (
+                    SELECT celex_id, bool_or(type != 'body') AS structured,
+                           bool_or(type = 'body') AS has_body
+                    FROM text_units GROUP BY celex_id
+                )
+                SELECT content_source, count(*),
+                       count(*) FILTER (WHERE NOT has_text),
+                       count(*) FILTER (WHERE legislative AND has_text AND NOT structured),
+                       count(*) FILTER (WHERE legislative AND has_body AND NOT structured),
+                       count(*) FILTER (WHERE has_text AND NOT has_units)
+                FROM (
+                    SELECT content_source, coalesce(full_text != '', false) AS has_text,
+                           units.celex_id IS NOT NULL AS has_units,
+                           document_type = ANY(?) AS legislative,
+                           coalesce(structured, false) AS structured, has_body
+                    FROM works LEFT JOIN units USING (celex_id)
+                ) GROUP BY content_source
+            """, [sorted(STRUCTURAL_DOC_TYPES)]).fetchall()
         except Exception:
+            logger.warning("Could not compute extraction statistics", exc_info=True)
             return
 
-        no_full_text = sum(1 for r in rows if not r[3])
-        no_structured = sum(
-            1 for r in rows
-            if r[1] in STRUCTURAL_DOC_TYPES and r[4] == 0 and r[3]
-        )
-        body_only = sum(
-            1 for r in rows
-            if r[1] in STRUCTURAL_DOC_TYPES and r[4] == 0 and r[5] > 0
-        )
-
         logger.info("--- Extraction statistics ---")
-        logger.info(f"  Total documents: {len(rows)}")
-        logger.info(f"  Documents with no full text: {no_full_text}")
-        logger.info(f"  R/L/D with full text but no structured units: {no_structured}")
-        logger.info(f"  R/L/D with body-only fallback: {body_only}")
-
-        # Break down by content source
-        from collections import Counter
-        no_text_sources = Counter(r[2] for r in rows if not r[3])
-        if no_text_sources:
+        logger.info("  Total documents: %d", sum(row[1] for row in rows))
+        logger.info("  Documents with no full text: %d", sum(row[2] for row in rows))
+        logger.info("  Documents with full text but zero units: %d", sum(row[5] for row in rows))
+        logger.info("  R/L/D with full text but no structured units: %d", sum(row[3] for row in rows))
+        logger.info("  R/L/D with body-only fallback: %d", sum(row[4] for row in rows))
+        missing = [(row[0], row[2]) for row in rows if row[2]]
+        if missing:
             logger.info("  No full text by source:")
-            for src, n in no_text_sources.most_common():
-                logger.info(f"    {src or 'NULL'}: {n}")
+            for source, count in sorted(missing, key=lambda pair: -pair[1]):
+                logger.info("    %s: %d", source or "NULL", count)
 
     def _setup_logging(self) -> None:
         """Configure file and console logging."""

@@ -18,12 +18,16 @@ from collections.abc import Iterator
 from lxml import etree
 
 from eurlex_builder.extractors.splitter import (
+    _ARTICLE_REFERENCE,
+    _PARA_MARKER_STRICT,
+    _REPLACEMENT_INTRO,
     _find_quoted_regions,
     _is_in_quoted_region,
+    remove_article_notes,
     split_article,
 )
 from eurlex_builder.html_parser import parse_html
-from eurlex_builder.utils import is_valid_celex, normalize_string
+from eurlex_builder.utils import is_valid_celex, normalize_string, strip_oj_notes
 
 logger = logging.getLogger("eurlex_builder")
 
@@ -99,13 +103,6 @@ _FOOTNOTE_REF_RE = re.compile(
     r"\[\d{4}\]\s*ECR|Ibidem|Ibid\.|Cf\.\s)",
 )
 
-# Trailing OJ footnote anchor glued to the end of a recital body:
-# "...measures. (1) OJ No L 169, 12.7.1993, p. 1."
-_RECITAL_TAIL_OJ_RE = re.compile(
-    r"\s*\(\s*\d+\s*\)\s*OJ\s+(?:No\s+)?[LC]?\s*\d+.*$",
-    re.DOTALL,
-)
-
 
 def _classify_recital(text: str) -> str | None:
     """Return a subtype for this recital text, or None for normal recitals.
@@ -118,11 +115,6 @@ def _classify_recital(text: str) -> str | None:
     if len(text.strip()) <= 30:
         return "subheading"
     return None
-
-
-def _strip_recital_tail(text: str) -> str:
-    """Strip trailing OJ/ECR footnote anchors glued to a recital."""
-    return _RECITAL_TAIL_OJ_RE.sub("", text).rstrip()
 
 
 def extract_html_full_text(raw_content: bytes) -> str | None:
@@ -189,6 +181,27 @@ def _extract_full_body(tree, *, exclude_footnotes: bool = False) -> str | None:
 # Standard structure extraction
 # ---------------------------------------------------------------------------
 
+_ARTICLE_ID = re.compile(r"art(?:_(\d+[a-z]*))?\Z")
+_PARAGRAPH_ID = re.compile(r"(\d+[a-z]*)\.(\d+[a-z]*)\Z")
+_ANNEX_ID = re.compile(r"anx_[IVXLCDMivxlcdm0-9]+\Z")
+
+
+def _anchor_number(value: str) -> str:
+    """Normalise numerical padding without discarding amendment suffixes."""
+    return value.lstrip("0") or "0"
+
+
+def _inside_article_or_annex(element, *, articles: bool = True) -> bool:
+    for parent in element.iterancestors():
+        identifier = parent.get("id", "")
+        if (
+            ((articles and _ARTICLE_ID.fullmatch(identifier)) or _ANNEX_ID.fullmatch(identifier))
+            and etree.QName(parent).localname == "div"
+        ):
+            return True
+    return False
+
+
 def _extract_standard_recitals(tree) -> list[dict]:
     """Extract recitals from standard OJ format.
 
@@ -201,10 +214,12 @@ def _extract_standard_recitals(tree) -> list[dict]:
     )
     for div in divs:
         div_id = div.get("id", "")
+        if _inside_article_or_annex(div):
+            continue
         number = div_id.replace("rct_", "", 1)
         text = _extract_text(div)
         if text:
-            cleaned = _strip_recital_tail(text)
+            cleaned = strip_oj_notes(text)
             units.append({
                 "type": "recital",
                 "subtype": _classify_recital(cleaned),
@@ -313,7 +328,7 @@ def _extract_table_recitals(tree) -> list[dict]:
                 )
                 if body_text and marker:
                     full = f"({marker.group(1)}) {body_text}"
-                    cleaned = _strip_recital_tail(full)
+                    cleaned = strip_oj_notes(full)
                     units.append({
                         "type": "recital",
                         "subtype": _classify_recital(cleaned),
@@ -395,12 +410,11 @@ def _extract_standard_articles(tree, *, granularity: str = "article") -> list[di
     """Extract articles from standard OJ format."""
     units: list[dict] = []
     # Match art_1, art_2a, etc. and also bare "art" (Sole Article).
-    divs = tree.xpath(
-        ".//*[local-name()='div' and re:test(@id, '^art(_\\d+[a-z]*)?$')]",
-        namespaces=NSMAP,
-    )
+    divs = tree.xpath(".//*[local-name()='div' and starts-with(@id, 'art')]")
     for div in divs:
         div_id = div.get("id", "")
+        if not _ARTICLE_ID.fullmatch(div_id) or _inside_article_or_annex(div):
+            continue
         number = div_id.replace("art_", "", 1) if "_" in div_id else "sole"
 
         # Extract title from child div with class 'eli-title'.
@@ -409,15 +423,18 @@ def _extract_standard_articles(tree, *, granularity: str = "article") -> list[di
         )
         title = _extract_text(title_els[0]) if title_els else None
 
-        # Body: walk children, descending into unclassed <div>s
-        # (modern OJ wraps each numbered paragraph in such a div, with the
-        # stem and each lettered point as separate child elements).
-        body_parts = _walk_article_body(div)
+        anchored = _anchored_article_body(div, number)
+        if anchored is not None:
+            body_parts, markers = anchored
+        else:
+            body_parts = _walk_article_body(div, preserve_replacements=True)
+            markers = None
 
         if body_parts or title:
             units.extend(split_article(
                 body_parts, number=number, title=title, granularity=granularity,
                 split_unnumbered_subparagraphs=True,
+                paragraph_markers=markers,
             ))
     return units
 
@@ -437,7 +454,46 @@ _BODY_INLINE_TAGS = frozenset({
 })
 
 
-def _walk_article_body(article_div) -> list[str]:
+def _anchored_article_body(
+    article, number: str,
+) -> tuple[list[str], list[tuple[int, int, str]]] | None:
+    """Use direct OJ paragraph IDs only when they cover the whole article."""
+    if (article.text or "").strip():
+        return None
+    expected = "1" if number == "sole" else _anchor_number(number)
+    parts: list[str] = []
+    markers: list[tuple[int, int, str]] = []
+    seen: set[str] = set()
+    offset = 0
+    for child in article:
+        if (child.tail or "").strip():
+            return None
+        if not isinstance(child.tag, str) or child.get("class") in _BODY_SKIP_CLASSES:
+            continue
+        anchor = _PARAGRAPH_ID.fullmatch(child.get("id", ""))
+        if (
+            etree.QName(child).localname != "div"
+            or not anchor
+            or _anchor_number(anchor[1]) != expected
+        ):
+            return None
+        paragraph = _anchor_number(anchor[2])
+        body = _walk_article_body(child, preserve_replacements=True)
+        marker = _PARA_MARKER_STRICT.match(body[0]) if body else None
+        if not marker or marker[1] != paragraph or paragraph in seen:
+            return None
+        seen.add(paragraph)
+        # Inner article headings can carry the opening quote. Keep their entire
+        # replacement block together even when it contains its own (a), (b), ...
+        if len(body) > 1 and _REPLACEMENT_INTRO.match(body[0][-1:] + body[1]):
+            body = [" ".join(body)]
+        markers.append((offset, offset + marker.end(), paragraph))
+        parts.extend(body)
+        offset += sum(len(part) + 1 for part in body)
+    return (parts, markers) if markers else None
+
+
+def _walk_article_body(article_div, *, preserve_replacements: bool = False) -> list[str]:
     """Collect body_parts from an article div, preserving point-level granularity.
 
     Descends into <div> containers that wrap paragraph sub-structure — both
@@ -448,11 +504,11 @@ def _walk_article_body(article_div) -> list[str]:
     documents.
     """
     parts: list[str] = []
-    _collect_body_parts(article_div, parts)
+    _collect_body_parts(article_div, parts, preserve_replacements=preserve_replacements)
     return parts
 
 
-def _collect_body_parts(container, parts: list[str]) -> None:
+def _collect_body_parts(container, parts: list[str], *, preserve_replacements: bool = False) -> None:
     """Keep block boundaries while joining direct text with inline descendants."""
     inline = [container.text] if container.text and container.text.strip() else []
     has_mixed_text = bool(inline) or any(child.tail and child.tail.strip() for child in container)
@@ -466,11 +522,20 @@ def _collect_body_parts(container, parts: list[str]) -> None:
     for child in container:
         child_class = child.get("class", "") or ""
         tag = etree.QName(child).localname if isinstance(child.tag, str) else ""
-        if not tag or tag in _HIDDEN_TEXT_TAGS or child_class in _BODY_SKIP_CLASSES:
+        # A heading after the outer stem belongs to quoted law. Preserve a
+        # nested art_* block intact, including its own title and inner numbers.
+        inner_heading = preserve_replacements and child_class == "oj-ti-art" and bool(parts)
+        if (
+            not tag or tag in _HIDDEN_TEXT_TAGS
+            or (child_class in _BODY_SKIP_CLASSES and not inner_heading)
+        ):
             pass
-        elif tag == "div" and child_class in _BODY_DESCEND_CLASSES and len(child):
+        elif (
+            tag == "div" and child_class in _BODY_DESCEND_CLASSES and len(child)
+            and not (preserve_replacements and _ARTICLE_ID.fullmatch(child.get("id", "")))
+        ):
             flush_inline()
-            _collect_body_parts(child, parts)
+            _collect_body_parts(child, parts, preserve_replacements=preserve_replacements)
         else:
             text = normalize_string(" ".join(_iter_visible_text(child)))
             # Standalone spans can carry separate point markers. Join inline
@@ -485,16 +550,14 @@ def _collect_body_parts(container, parts: list[str]) -> None:
     flush_inline()
 
 
-
 def _extract_standard_annexes(tree) -> list[dict]:
     """Extract annexes from standard OJ format."""
     units: list[dict] = []
-    divs = tree.xpath(
-        ".//*[local-name()='div' and re:test(@id, '^anx_[IVXLCDMivxlcdm0-9]+$')]",
-        namespaces=NSMAP,
-    )
+    divs = tree.xpath(".//*[local-name()='div' and starts-with(@id, 'anx_')]")
     for div in divs:
         div_id = div.get("id", "")
+        if not _ANNEX_ID.fullmatch(div_id):
+            continue
         number = div_id.replace("anx_", "", 1)
 
         # Title: child with class 'oj-doc-ti', but skip pure ANNEX headers.
@@ -551,7 +614,7 @@ def _extract_manual_recitals(tree) -> list[dict]:
 
         text = _extract_text(p)
         if text:
-            cleaned = _strip_recital_tail(text)
+            cleaned = strip_oj_notes(text)
             units.append({
                 "type": "recital",
                 "subtype": _classify_recital(cleaned),
@@ -737,7 +800,7 @@ def _extract_class_based_recitals(tree) -> list[dict]:
 
         if text.upper().startswith("WHEREAS"):
             counter += 1
-            cleaned = _strip_recital_tail(text)
+            cleaned = strip_oj_notes(text)
             units.append({
                 "type": "recital",
                 "subtype": _classify_recital(cleaned),
@@ -752,7 +815,7 @@ def _extract_class_based_recitals(tree) -> list[dict]:
         elif pending_number is not None:
             # This is the recital text following a bare "(N)".
             full = f"({pending_number}) {text}"
-            cleaned = _strip_recital_tail(full)
+            cleaned = strip_oj_notes(full)
             units.append({
                 "type": "recital",
                 "subtype": _classify_recital(cleaned),
@@ -766,7 +829,7 @@ def _extract_class_based_recitals(tree) -> list[dict]:
             # Skip footnote refs / inline cross-refs disguised as recitals.
             if _FOOTNOTE_REF_RE.match(text) or _INLINE_REF_START_RE.match(text):
                 continue
-            cleaned = _strip_recital_tail(text)
+            cleaned = strip_oj_notes(text)
             units.append({
                 "type": "recital",
                 "subtype": _classify_recital(cleaned),
@@ -794,11 +857,7 @@ def _extract_class_based_articles(
     )
 
     for p in art_paras:
-        if outside_standard_articles and p.xpath(
-            "ancestor::*[local-name()='div' and "
-            "re:test(@id, '^art(_[0-9]+[a-z]*)?$')]",
-            namespaces=NSMAP,
-        ):
+        if _inside_article_or_annex(p, articles=outside_standard_articles):
             continue
         title_text = _extract_text(p)
         number = None
@@ -820,7 +879,7 @@ def _extract_class_based_articles(
         body_parts: list[str] = []
         while sibling is not None:
             sib_class = sibling.get("class", "")
-            if sib_class in _CLASS_STOP:
+            if sib_class in _CLASS_STOP or _ANNEX_ID.fullmatch(sibling.get("id", "")):
                 break
             part = _extract_text(sibling)
             if part:
@@ -929,7 +988,7 @@ def _extract_consolidated_norm_recitals(tree) -> list[dict]:
             pending_number = numbered_match.group(1)
         elif pending_number is not None:
             full = f"({pending_number}) {text}"
-            cleaned = _strip_recital_tail(full)
+            cleaned = strip_oj_notes(full)
             units.append({
                 "type": "recital",
                 "subtype": _classify_recital(cleaned),
@@ -941,7 +1000,7 @@ def _extract_consolidated_norm_recitals(tree) -> list[dict]:
         elif numbered_match and len(text) >= 10:
             if _FOOTNOTE_REF_RE.match(text) or _INLINE_REF_START_RE.match(text):
                 continue
-            cleaned = _strip_recital_tail(text)
+            cleaned = strip_oj_notes(text)
             units.append({
                 "type": "recital",
                 "subtype": _classify_recital(cleaned),
@@ -1096,8 +1155,10 @@ def _looks_like_article_title(text: str) -> bool:
         return False
     if t[-1] in ":;,-":
         return False
+    # A rejected heading can be the subject of the following line,
+    # e.g. "Article 1" / "shall not apply ..." in Article 2 of 31991R3300.
     if re.match(
-        r"^This\s+(?:Regulation|Decision|Directive)\b", t, re.IGNORECASE,
+        r"^(?:This\s+(?:Regulation|Decision|Directive)\b|Article\s+\d)", t, re.IGNORECASE,
     ) or re.search(r"\bshall\b", t, re.IGNORECASE):
         return False
     return t[0].isupper()
@@ -1117,6 +1178,31 @@ def _match_annex_heading(text: str) -> re.Match | None:
     if _ANNEX_INLINE_CONTINUATION_RE.match(m.group(2).strip()):
         return None
     return m
+
+
+def _decision_reasoning(lines: list[str], operative_start: int) -> list[dict]:
+    """Keep the two printed sections of older competition decisions intact."""
+    if not operative_start or lines[operative_start - 1] != "HAS ADOPTED THIS DECISION:":
+        return []
+    preamble = lines[:operative_start - 1]
+    if preamble.count("Whereas:") != 1:
+        return []
+    reasoning = preamble[preamble.index("Whereas:") + 1:]
+    headings = [i for i, line in enumerate(reasoning) if re.match(r"^[IVX]+\. ", line)]
+    if len(headings) != 2 or headings[0] != 0:
+        return []
+
+    units = []
+    titles = ("I. THE FACTS", "II. LEGAL ASSESSMENT")
+    for start, end, title in zip(headings, [headings[1], len(reasoning)], titles):
+        section = " ".join(reasoning[start:end])
+        if not section.startswith(title + " "):
+            return []
+        units.append({
+            "type": "recital", "subtype": None, "number": None, "title": title,
+            "text": strip_oj_notes(section[len(title):].strip()),
+        })
+    return units
 
 
 def _extract_text_only(tree, *, include_recitals: bool, include_articles: bool,
@@ -1208,9 +1294,52 @@ def _extract_text_only(tree, *, include_recitals: bool, include_articles: bool,
     # after (annex reference lists, archival footnotes) is noise for our
     # purposes and gets stripped by strip_boilerplate later anyway.
     _signature_re = re.compile(r"^Done at \w+[,\s]+\d", re.IGNORECASE)
+    # Earlier references to Treaty articles occur in the reasoning of older
+    # decisions. Require a clear, unquoted formula and the first operative
+    # heading together, so later mentions of adoption cannot hide provisions.
+    operative_start = 0
+    for index, line in enumerate(raw_texts):
+        if _is_in_quoted_region(raw_offsets[index], quoted_regions):
+            continue
+        if _signature_re.match(line) or _match_annex_heading(line):
+            break
+        if re.fullmatch(r"(?:Article\s+1|Sole\s+Article)", line, re.IGNORECASE):
+            break
+        if (
+            re.fullmatch(
+                r"(?:HAS|HAVE)\s+(?:ADOPTED|DECIDED|AGREED)\s+"
+                r"(?:THIS\s+(?:REGULATION|DIRECTIVE|DECISION)|AS\s+FOLLOWS)\s*:?",
+                line, re.IGNORECASE,
+            )
+            and index + 1 < len(raw_texts)
+            and re.match(r"(?:Article\s+1|Sole\s+Article)\b", raw_texts[index + 1], re.IGNORECASE)
+        ):
+            operative_start = index + 1
+            break
+    reasoning = _decision_reasoning(raw_texts, operative_start)
+    if include_recitals:
+        units.extend(reasoning)
     past_signature = False
-    skip_next_caps = False
+    skip_subtitle_until = 0
     seen_enacting_formula = False
+
+    def _after_truncated_table(index: int, number: str | None) -> bool:
+        # A legacy table placeholder can swallow the closing quote of a
+        # replacement. Only reopen for a corroborated final outer provision.
+        return (
+            index > 0 and index + 3 < len(raw_texts)
+            and raw_texts[index - 1] == ">TABLE>"
+            and quoted_regions[-1][0] <= raw_offsets[index]
+            and quoted_regions[-1][1] == len(raw_text)
+            and raw_text[-1] not in "'’\"”»`´"
+            and current_article is not None
+            and str(current_article["number"]).isdigit()
+            and number == str(int(current_article["number"]) + 1)
+            and raw_texts[index] == f"Article {number}"
+            and raw_texts[index + 1].startswith("This Regulation shall enter into force")
+            and raw_texts[index + 2].startswith("This Regulation shall be binding in its entirety")
+            and bool(_signature_re.match(raw_texts[index + 3]))
+        )
 
     def _start_annex(match: re.Match) -> dict:
         return {
@@ -1238,7 +1367,7 @@ def _extract_text_only(tree, *, include_recitals: bool, include_articles: bool,
             return
         body = " ".join(current_recital["_body"]).strip()
         if include_recitals and sum(character.isalpha() for character in body) >= 3:
-            text = _strip_recital_tail(
+            text = strip_oj_notes(
                 f"({current_recital['number']}) {body}"
             )
             units.append({
@@ -1254,7 +1383,7 @@ def _extract_text_only(tree, *, include_recitals: bool, include_articles: bool,
         nonlocal current_article
         if current_article is not None:
             if include_articles:
-                body = current_article["_body"]
+                body = remove_article_notes(current_article["_body"])
                 title = current_article.get("title")
                 # A title with no body is a one-line article ("Repealed")
                 # that the title heuristic misread — demote it back to body
@@ -1279,8 +1408,14 @@ def _extract_text_only(tree, *, include_recitals: bool, include_articles: bool,
                 units.append(current_annex)
             current_annex = None
 
+    def _division_boundary(pos: int) -> bool:
+        return pos < len(raw_texts) and bool(
+            _CHAPTER_HEADING_RE.match(raw_texts[pos])
+            or re.fullmatch(r"Article \d+[a-z]?", raw_texts[pos])
+        )
+
     for idx, text in enumerate(raw_texts):
-        if not text:
+        if not text or (reasoning and idx < operative_start - 1):
             continue
 
         # Past the signature block: annexes follow it in the OJ layout, so
@@ -1315,22 +1450,35 @@ def _extract_text_only(tree, *, include_recitals: bool, include_articles: bool,
                 current_annex["_body"].append(text)
             continue
 
-        # Skip chapter/division headings and consolidated modification markers.
-        if _CHAPTER_HEADING_RE.match(text):
-            skip_next_caps = True
+        if idx < skip_subtitle_until or _CONSOLIDATED_MARKER_RE.match(text):
             continue
-        if _CONSOLIDATED_MARKER_RE.match(text):
-            continue
-        # Division subtitle: ALL CAPS short text immediately after a chapter
-        # heading (e.g. "RIGHTS AND EXCEPTIONS" after "CHAPTER II").
-        if (
-            skip_next_caps
-            and re.match(r"^[A-Z][A-Z\s,\-/()]+$", text)
-            and len(text) < 80
-        ):
-            skip_next_caps = False
-            continue
-        skip_next_caps = False
+        if not _is_in_quoted_region(raw_offsets[idx], quoted_regions):
+            # A division title can occupy the same paragraph as its label.
+            # Long subtitles need a following structural marker as evidence.
+            if _CHAPTER_HEADING_RE.match(text):
+                subtitle = raw_texts[idx + 1] if idx + 1 < len(raw_texts) else ""
+                if re.fullmatch(r"[A-Z][A-Z ,\-/()]+", subtitle) and (
+                    len(subtitle) < 80 or _division_boundary(idx + 2)
+                ):
+                    skip_subtitle_until = idx + 2
+                elif (
+                    text.startswith("Section ") and 0 < skip_subtitle_until == idx
+                    and re.fullmatch(r"[A-Z][a-z -]{4,60}", subtitle)
+                ):
+                    # A subsection following a numbered chapter with its own
+                    # title may introduce a short mixed-case heading.
+                    if _division_boundary(idx + 2):
+                        skip_subtitle_until = idx + 2
+                    elif _division_boundary(idx + 3) and re.fullmatch(
+                        r"A\. [A-Z][a-z -]{3,50}", raw_texts[idx + 2],
+                    ):
+                        skip_subtitle_until = idx + 3
+                continue
+            if (
+                current_article and current_article["_body"] and _division_boundary(idx + 1)
+                and re.fullmatch(r"(?:CHAPTER|TITLE|PART|SECTION) +[IVXLCDM\d]+ +[A-Z][A-Z ,\-/()]{5,}", text)
+            ):
+                continue
 
         is_enacting_formula = bool(re.match(
             r"^(?:HAS|HAVE)\s+(?:ADOPTED|DECIDED|AGREED)\b", text,
@@ -1347,9 +1495,11 @@ def _extract_text_only(tree, *, include_recitals: bool, include_articles: bool,
         # "Article 2(2) of Regulation (EC)..." or "Annex I to Directive..."
         # are longer and contain prepositions/conjunctions after the number.
         art_match = re.match(r"^(?:Sole\s+)?Article(?!s)(?:\s+(\d+[a-z]*))?", text, re.IGNORECASE)
-        if (
-            art_match
-            and _is_in_quoted_region(raw_offsets[idx], quoted_regions)
+        if idx < operative_start:
+            art_match = None
+        elif (
+            art_match and _is_in_quoted_region(raw_offsets[idx], quoted_regions)
+            and not _after_truncated_table(idx, art_match.group(1))
         ):
             art_match = None
         if art_match:
@@ -1363,9 +1513,10 @@ def _extract_text_only(tree, *, include_recitals: bool, include_articles: bool,
             # references, not body text to keep.
             elif after and re.match(r"^[.,;:\-–—\|]+$", after):
                 after = ""
-            # If text after "Article N" looks like a sentence continuation.
-            if art_match and after and re.match(
-                r"(?:\([a-z0-9]+\)|of |to |the |is |shall |and |in |for |or |which |has |was |provides |referred |,)",
+            if art_match and _ARTICLE_REFERENCE.match(after):
+                art_match = None
+            elif art_match and after and re.match(
+                r"(?:\([a-z0-9]+\)|to |the |is |shall |and |in |for |or |which |has |was |provides |referred |,)",
                 after,
                 re.IGNORECASE,
             ):
@@ -1384,8 +1535,8 @@ def _extract_text_only(tree, *, include_recitals: bool, include_articles: bool,
                         break
                 if next_text and (
                     next_text[0].islower()
-                    or re.match(r"^\(\d+\)\s*(?:of\b|thereof)", next_text)
-                    or next_text.startswith("thereof")
+                    or _ARTICLE_REFERENCE.match(next_text)
+                    or re.match(r"^\(\s*\d+\s*\)\s*(?:,|and Article\b)", next_text)
                 ):
                     art_match = None
 
@@ -1496,7 +1647,7 @@ def _extract_text_only(tree, *, include_recitals: bool, include_articles: bool,
             if include_recitals:
                 m = re.match(r"^(\d+)\.\s+(.*)", text)
                 if m:
-                    cleaned = _strip_recital_tail(m.group(2))
+                    cleaned = strip_oj_notes(m.group(2))
                     units.append({
                         "type": "recital",
                         "subtype": _classify_recital(cleaned),
@@ -1510,7 +1661,7 @@ def _extract_text_only(tree, *, include_recitals: bool, include_articles: bool,
             # (e.g. "...Article 7 thereof, Whereas experience has shown...")
             if include_recitals:
                 recital_counter += 1
-                cleaned = _strip_recital_tail(text)
+                cleaned = strip_oj_notes(text)
                 units.append({
                     "type": "recital",
                     "subtype": _classify_recital(cleaned),
@@ -2088,7 +2239,7 @@ class HtmlExtractor:
         if inc_art:
             units.extend(_extract_class_based_articles(tree, granularity=granularity))
         if inc_anx:
-            units.extend(_extract_class_based_annexes(tree))
+            units.extend(_extract_standard_annexes(tree) or _extract_class_based_annexes(tree))
         return units
 
     @staticmethod

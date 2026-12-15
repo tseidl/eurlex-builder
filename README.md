@@ -313,7 +313,23 @@ Article 5
 
 A short preamble before paragraph `1.` gets its own row with `paragraph_num = "0"`. Articles in amending acts (lists of edits to other regulations) are flagged `subtype = 'amendment_item'`; substantive replacement text within them stays untagged so downstream classifiers can keep it.
 
+In an explicit list of definitions, at least three consecutive numbered
+entries starting with a quoted term can use `(1)`, `(2)`, … as markers.
+Their numbers go in `paragraph_num`, so lettered lists inside different
+definitions have distinct parents. The introductory text gets number `0`.
+
 Recitals are emitted identically across all granularity settings.
+
+For modern OJ articles the parser uses paragraph IDs when every direct
+paragraph has a unique ID matching its printed number and parent article.
+Quoted replacement articles then stay within the amendment. Articles inside
+an explicit annex container remain part of the annex and are omitted when
+`include_annexes` is false.
+
+Some older competition decisions have two sections headed “I. THE FACTS”
+and “II. LEGAL ASSESSMENT” between “Whereas” and the enacting formula.
+For this layout each section is stored as a recital with its printed
+`title` and a NULL `number`. These can be much longer than numbered recitals.
 
 For legacy HTML, numbered table rows are accepted as recitals only when they
 form a credible drafting sequence. Nested numbered tables remain inside their
@@ -335,20 +351,33 @@ Run the pipeline.
 |---|---|
 | `config` | YAML config file |
 | `--fresh` | Clear checkpoints for the selected documents and re-process them |
-| `--retry-failed` | Re-attempt previously failed docs |
+| `--retry-failed` | Resume pending and failed documents in the selection (also the default) |
 | `--limit N` | Process only the first N remaining documents; later runs resume the rest |
 
-The pipeline resumes by default, skipping checkpointed docs. After an
-interrupted `--fresh` rebuild, re-run without `--fresh` to resume the new
-rebuild rather than clearing its completed checkpoints again.
-`--limit` is intended for canary runs and cannot be combined with `--fresh`.
+The CLI resumes by default and skips only successful checkpoints. After an
+interrupted `--fresh` rebuild, re-run without `--fresh`. Both `--limit` and
+`--retry-failed` are incompatible with `--fresh`. For the Python API, use
+`Pipeline.run(resume=True)` to resume. A bare `Pipeline.run()` starts a fresh run.
+
+Exports cover **all works in the database**. The default store checks the
+text extraction settings of retained works before clearing any checkpoints.
+To change granularity or other extraction settings, use a new directory or
+select all affected works with `--fresh`. Older rows without recorded settings
+produce a warning. This check cannot establish which parser version produced
+an older row.
 
 If any document attempted in this invocation fails, the command exits with
 status **1** after saving and exporting successful results. Its run manifest
 records `complete_with_failures`. Historical failures outside the attempted
 selection do not affect this exit status. Use `--retry-failed` to retry failures.
 A Python call to `Pipeline.run()` returns `RunResult(processed, failed)` with
-counts for the invocation; discovery and other fatal errors still raise.
+counts for the invocation. Discovery and other fatal errors still raise.
+
+Each successful document and its checkpoint commit together in DuckDB.
+A failed refresh keeps the previous rows, which can still appear in exports.
+If those rows have known incompatible extraction settings, the run skips
+Parquet/CSV export entirely and leaves the previous files in place. Resume
+the rebuild and check `validate` before using the results.
 
 Keyword filtering stops with an error if no EuroVoc concepts match or all
 matches are rejected. Set `filter_keywords: []` explicitly for an unfiltered
@@ -386,9 +415,25 @@ Add post-hoc metadata via SPARQL — no re-fetching content. Adds entry-into-for
 
 Completion is tracked separately for `metadata`, `relations`, and `eurovoc`, so categories can be run independently and resumed later. A successful response includes category completion sentinels; only then can an empty refresh remove stale values. Databases enriched by older releases are migrated to all-category checkpoints from `enriched_at` instead of unexpectedly re-fetching every work.
 
+If enrichment fails for any document, the CLI exits with status **1** after
+saving successful updates.
+
+Standalone `enrich` and `translate` update DuckDB. They warn about adjacent
+Parquet/CSV files and leave them untouched. To regenerate the four analytical
+tables without fetching documents, run the following Python code with your
+own paths and formats. It replaces existing files in the chosen directory.
+
+```python
+import duckdb
+from eurlex_builder.storage.export import export_tables
+
+with duckdb.connect("output/eurlex_builder.duckdb", read_only=True) as db:
+    export_tables(db, "output", ["parquet"])  # Add "csv" if needed.
+```
+
 ### `eurlex-builder status <db>`
 
-Print checkpoint summary (processed / failed counts + failure reasons).
+Print checkpoint counts and failure reasons using a read-only connection.
 
 ### `eurlex-builder validate <db>`
 
@@ -443,11 +488,15 @@ supplied the text. Suffixes record fallback and recovery steps:
 - `__pymupdf_<reason>` — degraded PDF extraction after a Docling timeout,
   partial result, crash, conversion error, oversize guard, or empty result.
 - `__translated` — translate-before-extract output (see the FAQ).
-- Since 0.3.0, `__recital_footnotes` and
-  `__preamble_columns` record conservative preamble cleanup on the PyMuPDF
-  fallback; `__pymupdf_headings` records a Docling heading move corroborated
-  against the same PDF's text layer. The stored `full_text` retains the original
-  text layer.
+- `__recital_footnotes`, `__preamble_columns` and `__operative_columns`
+  record footnote removal or reading-order repairs on the PyMuPDF fallback.
+  `__final_amendment` records a final entry-into-force article recovered
+  across a missing closing quotation mark on a verified two-column page.
+- `__pymupdf_headings`, `__pymupdf_columns` and `__pymupdf_recitals`
+  record Docling repairs corroborated by the same PDF's text layer. They
+  identify a delayed heading, a misplaced passage or a merged recital.
+  `__pymupdf_articles` records missing articles added from a complete
+  text-layer sequence. Layout repairs leave the source `full_text` unchanged.
 
 </details>
 
@@ -466,7 +515,7 @@ supplied the text. Suffixes record fallback and recovery steps:
 | `paragraph_num` | VARCHAR | `"1"`, `"1a"`, `"2"`, … when `article_granularity` ≠ `"article"`; `"0"` for preamble before paragraph 1. NULL otherwise |
 | `subparagraph_num` | VARCHAR | One-based subparagraph coordinate when point granularity emits structurally separate unnumbered subparagraphs |
 | `point_letter` | VARCHAR | `"a"`, `"b"`, … (or `"aa"` for amendment-inserted points) when `article_granularity = "point"`. NULL otherwise |
-| `title` | VARCHAR | Article or annex title |
+| `title` | VARCHAR | Article, annex or section title |
 | `text` | VARCHAR | Extracted text |
 | `text_translated` | VARCHAR | English translation (populated by `translate`) |
 
@@ -586,7 +635,7 @@ ensures every exported row was produced by the same package version and config.
 Run `eurlex-builder validate <db>` after the build and enrichment steps.
 
 For the one-off migration from the pre-isolation PDF extractor, follow
-[PDF isolation migration and repair](docs/pdf-isolation-repair.md). It records
+[PDF isolation migration and repair](https://github.com/tseidl/eurlex-builder/blob/main/docs/pdf-isolation-repair.md). It records
 the affected CELEX IDs, makes incomplete repair state queryable, and prevents a
 later unavailable source response from silently preserving suspect PDF output.
 
@@ -637,9 +686,29 @@ PDF counts can change when Docling's segmentation changes, a document takes the 
 <details>
 <summary><strong>What is the translate-before-extract fallback?</strong></summary>
 
-For non-English legislative PDFs, the pipeline can translate the extracted markdown to English via Opus-MT and re-parse it when requested structures are missing. This includes fewer than three requested recitals or no requested articles. The translated parse is adopted only when at least one requested structure count improves and none regress. Translation is all-or-nothing under the same quality guards used by the standalone command. Affected rows are marked with `content_source` ending in `__translated` and have `text_translated` pre-filled.
+For non-English legislative PDFs, the pipeline can translate the extracted markdown to English via Opus-MT and re-parse it when requested structures are missing. This includes fewer than three requested recitals or no requested articles. The translated parse must add at least one requested identifier, retain the existing identifiers in order within each structure type and preserve known article subdivision coordinates. Translation is all-or-nothing under the same quality guards used by the standalone command. Affected rows are marked with `content_source` ending in `__translated` and have `text_translated` pre-filled.
 
-Since 0.3.0, article headings, recital openers and signature/annex boundaries are also recognised directly in French, German, Italian, Dutch and Spanish — the existing non-English fetch fallback languages. This retains source-language structure even if translation fails. The PyMuPDF fallback uses font and position evidence to exclude identified recital footnotes, and repairs a narrow layout with the preamble on the left and operative text starting the right column. Ambiguous layouts keep their existing handling; general column reconstruction is not implemented. See the [PDF recovery validation](https://github.com/tseidl/eurlex-builder/blob/main/docs/pdf-preamble-review-2026-09-17.md) for scope and remaining limitations.
+The extractor recognises article headings, recital openers and signature
+and annex boundaries directly in French, German, Italian, Dutch and Spanish.
+This retains source-language structure even if translation fails. See the
+[PDF recovery validation](https://github.com/tseidl/eurlex-builder/blob/main/docs/pdf-preamble-review-2026-09-17.md).
+
+</details>
+
+<details>
+<summary><strong>How are two-column PDFs handled?</strong></summary>
+
+On older English Official Journal pages, the extractor checks page geometry
+against the text layer and looks for evidence of reading order in recital,
+article and list numbering. It can also reconnect some unnumbered preambles.
+The PyMuPDF fallback reads confirmed columns from left to right. When Docling
+misplaces a passage, the extractor can use the same PDF to check the proposed
+order before moving it. Ambiguous pages keep their original order.
+
+This needs a usable text layer. Scans, damaged headings and complex layouts
+can still produce incomplete or interleaved text. Check the
+[column recovery results](https://github.com/tseidl/eurlex-builder/blob/main/docs/pdf-column-review-2026-12-14.md)
+for examples and remaining errors.
 
 </details>
 
@@ -647,7 +716,7 @@ Since 0.3.0, article headings, recital openers and signature/annex boundaries ar
 
 ## Verification status
 
-The configuration accepts six document types plus raw CELEX IDs, but they are not equally validated. A smoke test (July 2026, v0.1.0, 17 documents spanning 1962–2021; full report in [docs/doc-type-verification.md](docs/doc-type-verification.md)) established:
+The configuration accepts six document types plus raw CELEX IDs, but they are not equally validated. A smoke test (July 2026, v0.1.0, 17 documents spanning 1962–2021; full report in [docs/doc-type-verification.md](https://github.com/tseidl/eurlex-builder/blob/main/docs/doc-type-verification.md)) established:
 
 | Document type | Status |
 |---|---|
@@ -680,11 +749,11 @@ config.yaml (Pydantic-validated)
   │     storage                 — DuckDB: works, text_units, relations, checkpoint
   ├─ Translation                — Opus-MT, sequential post-processing
   ├─ Enrichment                 — SPARQL: dates, ELI, procedure, EuroVoc, repeals
-  ├─ Export                     — Polars → Parquet/CSV
+  ├─ Export                     — Arrow batches → Parquet (PyArrow) / CSV (Polars)
   └─ Reports                    — missing-content TSV, extraction stats
 ```
 
-*More on how the six HTML structures are detected and parsed: [extraction approach](docs/extraction-approach-summary.md).*
+*More on how the six HTML structures are detected and parsed: [extraction approach](https://github.com/tseidl/eurlex-builder/blob/main/docs/extraction-approach-summary.md).*
 
 All data sourced through official EU APIs:
 - **SPARQL**: `https://publications.europa.eu/webapi/rdf/sparql`
@@ -716,7 +785,7 @@ If you use this package, please cite the accompanying paper and the software:
 }
 ```
 
-The DOI above is the Zenodo *concept DOI*, which always points to the latest release. For reproducibility, cite the *version DOI* of the release you actually used (listed on the Zenodo record) and state the version number. See also [`CITATION.cff`](CITATION.cff).
+The DOI above is the Zenodo *concept DOI*, which always points to the latest release. For reproducibility, cite the *version DOI* of the release you actually used (listed on the Zenodo record) and state the version number. See also [`CITATION.cff`](https://github.com/tseidl/eurlex-builder/blob/main/CITATION.cff).
 
 ---
 

@@ -570,3 +570,43 @@ def test_trailing_subparagraph_gets_structural_number():
     trailing = [unit for unit in units if "public authorities" in unit["text"]]
     assert all(unit["subparagraph_num"] == "1" for unit in primary)
     assert trailing[0]["subparagraph_num"] == "2"
+
+
+@pytest.mark.parametrize("bullet", ["", "- "])
+def test_parenthesized_definitions_keep_separate_point_sequences(bullet):
+    body = [
+        "For the purposes of this Code, the following definitions shall", "apply:",
+        bullet + "( 1 ) 'Goods' means listed products.",
+        bullet + "(2) 'Use' means:", "(a) placing;", "(b) entry.",
+        bullet + "( 3 )", "'Procedure' means:", "(a) release;", "(b) transit.",
+    ]
+    units = split_article(body, number="4", title=None, granularity="point")
+    assert [(u["paragraph_num"], u["point_letter"]) for u in units] == [
+        ("0", None), ("1", None), ("2", None), ("2", "a"), ("2", "b"),
+        ("3", None), ("3", "a"), ("3", "b"),
+    ]
+    assert units[4]["text"] == "entry."
+    assert units[6]["text"] == "release;"
+    assert len(split_article(body, number="4", title=None, granularity="article")) == 1
+
+
+@pytest.mark.parametrize("change", ["gap", "unquoted", "citation", "replacement", "no_intro"])
+def test_numbered_definitions_require_an_unquoted_complete_run(change):
+    body = [
+        "The following definitions shall apply:", "(1) 'One' means a first item.",
+        "(2) 'Two' means a second item.", "(3) 'Three' means a third item.",
+    ]
+    if change == "gap":
+        body[2] = "(5) 'Five' means a different item."
+    elif change == "unquoted":
+        body[2] = "(2) The provision shall apply."
+    elif change == "citation":
+        body[2] = "(2) OJ C 12, 1.1.1992, p. 1."
+    elif change == "replacement":
+        body[0] = "The following shall be inserted: ‘The following definitions shall apply:"
+        body[-1] += "’."
+    else:
+        body[0] = "The following items shall apply:"
+    units = split_article(body, number="4", title=None, granularity="paragraph")
+    assert len(units) == 1
+    assert units[0]["paragraph_num"] is None

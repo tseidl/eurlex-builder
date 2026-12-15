@@ -88,6 +88,155 @@ def test_api_result_counts_only_documents_attempted_with_limit(tmp_path, monkeyp
     assert pipeline.run(resume=True) == RunResult()
 
 
+@pytest.mark.parametrize("parallel", [False, True])
+def test_document_and_processed_checkpoint_rollback_together(tmp_path, monkeypatch, parallel):
+    pipeline = _make_pipeline(tmp_path, monkeypatch, parallel=parallel)
+    store = pipeline.store
+    celex_id = "32020R0001"
+    store.save_work({"celex_id": celex_id, "full_text": "previous work"})
+    store.save_text_units(celex_id, [{"type": "body", "text": "previous units"}])
+    store.mark_processed(celex_id)
+    mark_processed = store.mark_processed
+
+    def fail_after_checkpoint(cid):
+        mark_processed(cid)
+        if cid == celex_id:
+            raise RuntimeError("interrupted save")
+
+    monkeypatch.setattr(store, "mark_processed", fail_after_checkpoint)
+    assert pipeline.run(resume=False) == RunResult(processed=1, failed=1)
+    with duckdb.connect(store.db_path, read_only=True) as conn:
+        assert conn.execute(
+            """SELECT full_text, text, status, error, settings_json
+               FROM works JOIN text_units USING (celex_id) JOIN _checkpoint USING (celex_id)
+               LEFT JOIN _extraction_settings USING (celex_id) WHERE celex_id = ?""",
+            [celex_id],
+        ).fetchone() == ("previous work", "previous units", "failed", "interrupted save", None)
+    assert pl.read_parquet(tmp_path / "works.parquet").filter(
+        pl.col("celex_id") == celex_id
+    )["full_text"].to_list() == ["previous work"]
+
+
+def test_document_interrupt_rolls_back_first_insert(tmp_path, monkeypatch):
+    pipeline = _make_pipeline(tmp_path, monkeypatch)
+    store = pipeline.store
+    monkeypatch.setattr(store, "mark_processed", Mock(side_effect=KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        pipeline.run(resume=True)
+    with duckdb.connect(store.db_path, read_only=True) as conn:
+        for table in ("works", "text_units", "_checkpoint", "_extraction_settings"):
+            assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+        assert conn.execute("SELECT status FROM dataset_runs").fetchone()[0] == "failed"
+
+
+def test_retry_retains_unattempted_failures_and_disallows_fresh(tmp_path, monkeypatch):
+    pipeline = _make_pipeline(tmp_path, monkeypatch)
+    store = pipeline.store
+    for celex_id in ("32020R0001", "32020R0002", "31999R0001"):
+        store.mark_failed(celex_id, "outage")
+    with pytest.raises(ValueError, match="fresh"):
+        pipeline.run(resume=False, retry_failed=True)
+    assert pipeline.run(retry_failed=True, limit=1) == RunResult(processed=1)
+    with duckdb.connect(store.db_path, read_only=True) as conn:
+        assert dict(conn.execute("SELECT celex_id, status FROM _checkpoint").fetchall()) == {
+            "32020R0001": "processed", "32020R0002": "failed", "31999R0001": "failed",
+        }
+
+
+def test_resume_checks_settings_before_skipping_or_adding_works(tmp_path, monkeypatch):
+    pipeline = _make_pipeline(tmp_path, monkeypatch)
+    assert pipeline.run(resume=True, limit=1) == RunResult(processed=1)
+
+    for ids in (["32020R0001", "32020R0002"], ["32020R0002"]):
+        pipeline = _make_pipeline(tmp_path, monkeypatch)
+        pipeline.config.data.celex_ids = ids
+        pipeline.config.processing.text_extraction.article_granularity = "point"
+        with pytest.raises(SelectionError, match="32020R0001"):
+            pipeline.run(resume=True)
+
+    pipeline = _make_pipeline(tmp_path, monkeypatch, parallel=True)
+    pipeline.config.metadata.project_name = "Extended dataset"
+    pipeline.config.data.celex_ids.append("32020R0003")
+    assert pipeline.run(resume=True) == RunResult(processed=2)
+
+
+def test_fresh_unavailable_refetch_preserves_old_settings_until_success(tmp_path, monkeypatch):
+    from eurlex_builder.validate import _validate_connection
+
+    pipeline = _make_pipeline(tmp_path, monkeypatch)
+    assert pipeline.run(resume=True) == RunResult(processed=2)
+
+    pipeline = _make_pipeline(tmp_path, monkeypatch)
+    export = Mock(wraps=pipeline.store.export)
+    monkeypatch.setattr(pipeline.store, "export", export)
+    pipeline.config.processing.text_extraction.article_granularity = "point"
+    original = pipeline.source.fetch_content
+    monkeypatch.setattr(
+        pipeline.source, "fetch_content",
+        lambda cid: None if cid == "32020R0002" else original(cid),
+    )
+    assert pipeline.run(resume=False) == RunResult(processed=1, failed=1)
+    export.assert_not_called()
+    with duckdb.connect(pipeline.store.db_path, read_only=True) as conn:
+        assert "mixed_extraction_settings" in {i["code"] for i in _validate_connection(conn)}
+        assert conn.execute(
+            """SELECT status, settings_json::JSON->>'article_granularity', text
+               FROM _checkpoint JOIN _extraction_settings USING (celex_id)
+               JOIN text_units USING (celex_id) WHERE celex_id = '32020R0002'"""
+        ).fetchone() == ("failed", "article", "Operative text.")
+
+    pipeline = _make_pipeline(tmp_path, monkeypatch)
+    pipeline.config.processing.text_extraction.article_granularity = "point"
+    pipeline.config.data.celex_ids = ["32020R0001"]
+    with pytest.raises(SelectionError, match="32020R0002"):
+        pipeline.run(resume=True)
+
+    pipeline = _make_pipeline(tmp_path, monkeypatch)
+    pipeline.config.processing.text_extraction.article_granularity = "point"
+    assert pipeline.run(resume=True) == RunResult(processed=1)
+    with duckdb.connect(pipeline.store.db_path, read_only=True) as conn:
+        assert "mixed_extraction_settings" not in {i["code"] for i in _validate_connection(conn)}
+
+
+def test_legacy_rows_warn_without_inventing_settings(tmp_path, monkeypatch, caplog):
+    pipeline = _make_pipeline(tmp_path, monkeypatch)
+    store = pipeline.store
+    store.save_work({"celex_id": "32020R0001", "full_text": "legacy"})
+    store.mark_processed("32020R0001")
+    assert pipeline.run(resume=True) == RunResult(processed=1)
+    assert "Cannot verify extraction settings for 1 existing work" in caplog.text
+    with duckdb.connect(store.db_path, read_only=True) as conn:
+        assert conn.execute("SELECT celex_id FROM _extraction_settings").fetchall() == [
+            ("32020R0002",),
+        ]
+
+
+def test_interrupted_fresh_run_can_resume_with_new_extraction_settings(tmp_path, monkeypatch):
+    pipeline = _make_pipeline(tmp_path, monkeypatch)
+    assert pipeline.run(resume=True) == RunResult(processed=2)
+    pipeline = _make_pipeline(tmp_path, monkeypatch)
+    pipeline.config.processing.text_extraction.include_recitals = False
+    original = pipeline.source.fetch_content
+
+    def interrupt_second_fetch(celex_id):
+        if celex_id == "32020R0002":
+            raise KeyboardInterrupt
+        return original(celex_id)
+
+    monkeypatch.setattr(pipeline.source, "fetch_content", interrupt_second_fetch)
+    with pytest.raises(KeyboardInterrupt):
+        pipeline.run(resume=False)
+
+    pipeline = _make_pipeline(tmp_path, monkeypatch)
+    pipeline.config.processing.text_extraction.include_recitals = False
+    assert pipeline.run(resume=True) == RunResult(processed=1)
+    with duckdb.connect(pipeline.store.db_path, read_only=True) as conn:
+        assert conn.execute(
+            """SELECT count(*), count(DISTINCT settings_json) FROM _extraction_settings
+               JOIN _checkpoint USING (celex_id) WHERE status = 'processed'"""
+        ).fetchone() == (2, 1)
+
+
 @pytest.mark.parametrize("review", ["no_matches", "reject_all", "accept", "no_filter"])
 def test_eurovoc_selection_never_silently_broadens_query(tmp_path, monkeypatch, review):
     source = Mock()

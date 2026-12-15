@@ -146,8 +146,9 @@ does not satisfy the Docling heading-move guard, which correctly declines.
   Fixture checks also cover article membership and unchanged surrounding units.
 - Ruff, configured Python-3.11-targeted mypy on Python 3.13, the local Python
   3.14 type check, and Python 3.11 grammar parsing pass. There is no new GitHub
-  CI result or Python 3.11 runtime test in this local validation record. Release
-  CI is recorded separately in `project-state.md`. Wheel and source
+  CI result or Python 3.11 runtime test in this local validation record.
+  [Release CI](https://github.com/tseidl/eurlex-builder/actions/runs/35192511874)
+  ran separately. Wheel and source
   builds and `twine check` pass. Both artifacts contain the tested modules and
   exclude local instructions/private inventories; the source archive contains
   all PDF fixtures. Their hashes are recorded in the manifest. These are local

@@ -46,3 +46,4 @@ docs/*.html
 .python-version
 AGENTS.md
 CLAUDE.md
+/project-state.md

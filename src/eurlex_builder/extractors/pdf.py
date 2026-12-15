@@ -24,15 +24,26 @@ from pathlib import Path
 from typing import IO, Literal
 
 from eurlex_builder.errors import DoclingStartupError
-from eurlex_builder.extractors.pdf_headings import repair_docling_heading
+from eurlex_builder.extractors.pdf_columns import damaged_article_number
+from eurlex_builder.extractors.pdf_headings import (
+    has_reversed_headings,
+    repair_docling_columns,
+    repair_docling_heading,
+    repair_docling_pages,
+)
 from eurlex_builder.extractors.pdf_languages import LEGISLATIVE_MARKERS, is_next_annex
-from eurlex_builder.extractors.pdf_layout import prepare_pymupdf_structure
+from eurlex_builder.extractors.pdf_layout import (
+    _ENTRY_INTO_FORCE,
+    prepare_pymupdf_structure,
+)
 from eurlex_builder.extractors.splitter import (
+    _ARTICLE_REFERENCE,
     _find_quoted_regions,
     _is_in_quoted_region,
+    remove_article_notes,
     split_article,
 )
-from eurlex_builder.utils import strip_boilerplate
+from eurlex_builder.utils import OJ_CITATION, strip_boilerplate, strip_oj_notes
 
 logger = logging.getLogger("eurlex_builder")
 
@@ -748,6 +759,56 @@ def _merge_complete_pymupdf_articles(
     return [*recitals, *articles, *other, *annexes], True
 
 
+def _recover_merged_recital(
+    units: list[dict], markdown: str, layer: str,
+) -> list[dict] | None:
+    """Recover a missing continuation only if Docling printed it before the recitals."""
+    old = [u for u in units if u["type"] == "recital"]
+    new = _parse_legislative_markdown(
+        layer, include_articles=False, include_recitals=True, include_annexes=False,
+    )
+    if len(new) != len(old) + 1 or any(
+        not u["text"].startswith("Whereas") for u in old + new
+    ):
+        return None
+
+    def compact(text: str) -> str:
+        return "".join(text.split()).replace("\xad", "").replace("—", "-")
+
+    original = [compact(u["text"]) for u in old]
+    recovered = [compact(u["text"]) for u in new]
+    # The first line of the right column can be attached to a citation
+    # instead of another recital. Every other recital must agree in full.
+    intro = compact(markdown.partition("\nWhereas")[0])
+    for i, passage in enumerate(recovered):
+        if (
+            len(passage) >= 80 and intro.count(passage) == 1
+            and recovered[:i] + recovered[i+1:] == original
+        ):
+            return [*new, *(u for u in units if u["type"] != "recital")]
+    for i, unit in enumerate(old):
+        if not re.match(r"^Whereas\b.*\bWhereas\b", unit["text"]):
+            continue
+        if original[:i] != recovered[:i] or original[i+1:] != recovered[i+2:]:
+            continue
+        # The second opening was attached directly to the truncated first recital.
+        suffix = recovered[i+1]
+        if not original[i].endswith(suffix):
+            continue
+        prefix = original[i].removesuffix(suffix)
+        missing = recovered[i].removeprefix(prefix)
+        if (
+            prefix and recovered[i].startswith(prefix) and len(missing) >= 40
+            and missing in compact(markdown.partition("Whereas")[0])
+        ):
+            retained = [dict(u, number=str(n)) for n, u in enumerate(old[i + 1:], i + 3)]
+            return [
+                *old[:i], *new[i:i + 2], *retained,
+                *(u for u in units if u["type"] != "recital"),
+            ]
+    return None
+
+
 class PdfExtractor:
     """Extracts text from PDF documents using Docling."""
 
@@ -785,25 +846,59 @@ class PdfExtractor:
 
         source_markdown = markdown
         pymupdf_text = ""
-        if include_articles and extraction_metadata.get("pdf_backend") == "docling":
+        docling = extraction_metadata.get("pdf_backend") == "docling"
+        check_columns = docling and language == "eng" and (include_articles or include_recitals)
+        merged_recital = check_columns and include_recitals and re.search(
+            r"(?m)^(?:Whereas\b|Having regard to )[^\n]*\bWhereas\b", markdown,
+        )
+        numbered_preamble = check_columns and re.search(
+            r"(?m)^-[ \t]*\( *\d+ *\) *Whereas\b", markdown,
+        )
+        # A missing enacting formula can leave the first operative passage
+        # inside the final recital even in recital-only runs.
+        reversed_articles = check_columns and has_reversed_headings(markdown)
+        repairs: list[str] = []
+        if docling and (include_articles or (language == "eng" and include_recitals)):
             pymupdf_text = (
                 extraction_metadata.get("pdf_text_layer")
                 if "pdf_text_layer" in extraction_metadata
                 else extract_pdf_full_text(raw_content)
             ) or ""
-            if pymupdf_text:
+            if include_articles and pymupdf_text:
                 markdown, heading_repair = repair_docling_heading(markdown, pymupdf_text, language)
                 if heading_repair:
                     extraction_metadata["pdf_heading_repair"] = heading_repair
                     if heading_repair["status"] == "repaired":
-                        extraction_metadata["pdf_representation_repair"] = "pymupdf_headings"
-                        extraction_metadata["markdown"] = markdown
+                        repairs.append("pymupdf_headings")
                         logger.info("Recovered displaced PDF heading for %s: %s", celex_id, heading_repair)
                     else:
                         logger.warning("Retaining PDF heading order for %s: %s", celex_id, heading_repair)
+
+        reversed_articles = (
+            reversed_articles and "Official Journal of the European Communities" in pymupdf_text
+        )
         layout_changes: dict[str, list[int]] = {}
+        layer = pymupdf_text
+        preamble_pages: list[int] = []
         if extraction_metadata.get("pdf_backend") == "pymupdf":
             markdown, layout_changes = prepare_pymupdf_structure(raw_content, markdown, language)
+        elif (numbered_preamble or merged_recital or reversed_articles) and pymupdf_text:
+            column_pages: dict[int, str] = {}
+            layer, changes = prepare_pymupdf_structure(
+                raw_content, pymupdf_text, language, column_pages=column_pages,
+            )
+            preamble_pages = changes.get("preamble_columns", [])
+            moved_pages: list[int] = []
+            if reversed_articles:
+                pages = {n: _strip_legacy_page_headers(page.replace("\xad", ""))
+                         for n, page in column_pages.items()}
+                markdown, moved_pages = repair_docling_pages(markdown, pages)
+            if numbered_preamble:
+                markdown, moved = repair_docling_columns(markdown, column_pages)
+                moved_pages.extend(moved)
+            if moved_pages:
+                layout_changes["docling_columns"] = sorted(set(moved_pages))
+                repairs.append("pymupdf_columns")
 
         # Parse the markdown into structured text units.
         units = _parse_legislative_markdown(
@@ -813,38 +908,37 @@ class PdfExtractor:
             include_annexes=include_annexes,
             article_granularity=article_granularity,
             language=language,
+            final_amendment="final_amendment" in layout_changes,
+            legacy_journal="Official Journal of the European Communities" in layer,
         )
+        if merged_recital and preamble_pages:
+            recovered = _recover_merged_recital(units, markdown, layer)
+            if recovered:
+                units = recovered
+                layout_changes["preamble_columns"] = preamble_pages
+                repairs.append("pymupdf_recitals")
+
+        if include_articles and out_metadata is not None and docling and pymupdf_text:
+            pymupdf_units = _parse_legislative_markdown(
+                pymupdf_text,
+                include_recitals=include_recitals,
+                include_articles=include_articles,
+                include_annexes=include_annexes,
+                article_granularity=article_granularity,
+                language=language,
+            )
+            units, repaired = _merge_complete_pymupdf_articles(units, pymupdf_units)
+            if repaired:
+                repairs.append("pymupdf_articles")
+                logger.info("Recovered a complete article sequence for %s from the PDF text layer", celex_id)
+
         if layout_changes and units:
             extraction_metadata["pdf_layout_changes"] = layout_changes
+            logger.info("PDF layout cleanup for %s: %s", celex_id, layout_changes)
+        if repairs:
+            extraction_metadata["pdf_representation_repair"] = "__".join(repairs)
+        if (layout_changes and units or repairs) and markdown != source_markdown:
             extraction_metadata["markdown"] = markdown
-            logger.info("PDF preamble cleanup for %s: %s", celex_id, layout_changes)
-
-        if (
-            include_articles
-            and out_metadata is not None
-            and out_metadata.get("pdf_backend") == "docling"
-        ):
-            if pymupdf_text:
-                pymupdf_units = _parse_legislative_markdown(
-                    pymupdf_text,
-                    include_recitals=include_recitals,
-                    include_articles=include_articles,
-                    include_annexes=include_annexes,
-                    article_granularity=article_granularity,
-                    language=language,
-                )
-                units, repaired = _merge_complete_pymupdf_articles(
-                    units, pymupdf_units,
-                )
-                if repaired:
-                    out_metadata["pdf_representation_repair"] = "__".join(filter(None, [
-                        out_metadata.get("pdf_representation_repair"), "pymupdf_articles",
-                    ]))
-                    logger.info(
-                        "Recovered a complete article sequence for %s from "
-                        "the PDF text layer",
-                        celex_id,
-                    )
 
         # Clean up: trim OJ references, signatures, and page headers from units.
         for unit in units:
@@ -891,11 +985,6 @@ _PDF_FOOTNOTE_REF_RE = re.compile(
     r"^-?\s*\(\d+\)\s+(?:OJ\s+(?:No\s+)?[LC]?\s*\d|"
     r"\[\d{4}\]\s*ECR|Ibidem|Ibid\.|Cf\.\s)",
 )
-_PDF_RECITAL_TAIL_OJ_RE = re.compile(
-    r"\s*\(\s*\d+\s*\)\s*OJ\s+(?:No\s+)?[LC]?\s*\d+.*$",
-    re.DOTALL,
-)
-
 # OJ footnote line ("( 1 ) OJ L 169, 12.7.1993, p. 1.") — trailing noise
 # after the last annex, not annex content. Tolerates Docling's "( 1 )" spacing.
 _OJ_FOOTNOTE_LINE_RE = re.compile(r"^-?\s*\(\s*\d+\s*\)\s*OJ\b")
@@ -904,16 +993,122 @@ _PDF_PAGE_HEADER_LINE_RE = re.compile(
     r"(?:No\s+)?[LC]\s*\d+/\d+|\d{1,2}\s*\.\s*\d{1,2}\s*\.\s*\d{2,4})$",
 )
 
+# OCR often misreads a superscript note number. Only accept such markers
+# when the entire line is a dated, paginated Official Journal citation.
+_OCR_NOTE_LINE = re.compile(
+    r"^(?:\([ \t]*\S{1,2}[ \t]*\)?|[A-Za-z0-9]{1,2}[ \t]*\)|[0-9Oo])\s*"
+    + OJ_CITATION + r"$", re.MULTILINE,
+)
+_UNPUBLISHED_DECISION = re.compile(
+    r"(?m)^\\?_\( *\d+ *\) OJ No C \d+ *,[ \d.]+, *p\. *\d+ and Decision of "
+    r"\d{1,2} [A-Z][a-z]+\s+\d{4} \(not yet published in the Official Journal\)\.$",
+)
+_JOINT_OJ_NOTE = re.compile(
+    r"(?m)^\( *\d+ *\) OJ No [LC] \d+ *,[ \d.]+, p\. *\d+ and OJ No [LC] \d+ *,"
+    r"[ \d.\n]+\d{4} *\.$",
+)
+# A group of references to the legislative procedure can interrupt a recital
+# at the bottom of the left column. Match only a complete group of citations.
+_OJ_C = r"\( *OJ\s+No C [\d., p\n]+\)"
+_EVENT_DATE = r"\d{1,2} [A-Z][a-z]+\s+\d{4}"
+_PROCEDURE_NOTES = re.compile(
+    r"(?m)^\(['1]\) OJ No C \d+ *,[ I\d.,\n]+p\. *\d+ and OJ No C \d+ *,[ \d.,\n]+p\. *\d+ *\.\n"
+    r"\( *2 *\) OJ No C \d+ *,[ \d.,]+p\.? *\d+ *\.\n"
+    rf"\(['3]\) Opinion of the European Parliament of {_EVENT_DATE} {_OJ_C}, "
+    rf"confirmed on {_EVENT_DATE} {_OJ_C}; Council common\s+position of {_EVENT_DATE}\s+{_OJ_C} "
+    rf"and Decision of the European Parliament of {_EVENT_DATE} {_OJ_C}\."
+    r"(?=\nArticle \d+[a-z]? of the Treaty\b)",
+)
+_OJ_PAGE = r"(?:No +)?[LC] *\d+ */ *\d+"
+_OJ_DATE = r"\d{1,2} *\.\s*\d{1,2} *\.\s*\d{2,4}"
+_OJ_JOURNAL = r"Official Journal of the European (?:Communities|Union)"
+_OJ_LANGUAGE = r"(?:[IF ]*EN[ I!-]*\n(?:I\n)?)?"
+_OLD_PAGE_HEADER = re.compile(
+    rf"^(?:{_OJ_PAGE}\n{_OJ_LANGUAGE}{_OJ_JOURNAL}\n{_OJ_DATE}|"
+    rf"{_OJ_DATE}\n{_OJ_LANGUAGE}(?:{_OJ_JOURNAL}\n{_OJ_PAGE}|{_OJ_PAGE}\n{_OJ_JOURNAL})|"
+    rf"{_OJ_LANGUAGE}{_OJ_JOURNAL}\n{_OJ_DATE}\n{_OJ_PAGE})$",
+    re.MULTILINE,
+)
+_COMMITTEE_OPINION = re.compile(
+    r"Whereas the measures provided for in this Regulation are in accordance with "
+    r"the opinion of the (?:Management )?Committee [^,;.]{1,80},$",
+)
+
+
+def _strip_legacy_page_headers(text: str) -> str:
+    """A stray OJ date can otherwise become a numbered paragraph such as 23."""
+    journal = "Official Journal of the European Communities"
+    if journal not in text:
+        return text
+    pages = text.split("\n\n")
+    for pos, page in enumerate(pages):
+        lines = page.split("\n", 5)
+        if journal not in lines[:5]:
+            continue
+        # The earliest English OJ alternated the side of the page number.
+        if journal in lines[:2] and re.fullmatch(r"\d{1,4}", lines[1 - lines.index(journal)]):
+            pages[pos] = "\n".join(lines[2:])
+            continue
+        # Accept a damaged language label only between the three known fields.
+        fields = set()
+        for i, line in enumerate(lines[:5]):
+            if line == journal:
+                fields.add("journal")
+            elif re.fullmatch(r"(?:- +)?No +[LC] *\d[\dA-Z]* */ *\d+", line):
+                fields.add("page")
+            elif re.fullmatch(r"\d{1,2} *\. *[a-zA-Z0-9]{1,2} *\. *\d{2,4}", line):
+                fields.add("date")
+            elif i == 0 or len(line) > 5 or re.match(r"^\d+ *[.)]", line):
+                break
+            if len(fields) == 3:
+                pages[pos] = "\n".join(lines[i+1:])
+                break
+    return "\n\n".join(pages)
+
+
+def _clean_oj_lines(lines: list[str], *, before_enactment: bool = False) -> list[str]:
+    if not any("OJ " in line or "Official Journal" in line for line in lines):
+        return lines
+    content = "\n".join(lines)
+    if "OJ No C" in content:
+        content = _JOINT_OJ_NOTE.sub("", content)
+        content = _UNPUBLISHED_DECISION.sub("", content)
+        if "Opinion of the European Parliament" in content:
+            content = _PROCEDURE_NOTES.sub("", content)
+    if before_enactment:
+        # In a two-column scan an operative fragment can precede the formula
+        # on the next page. A completed committee opinion closes the recital.
+        header = _OLD_PAGE_HEADER.search(content)
+        if header:
+            preceding = content[:header.start()]
+            prose = " ".join(_OCR_NOTE_LINE.sub("", preceding).split())
+            if "OJ " in preceding and _COMMITTEE_OPINION.fullmatch(prose):
+                return [prose]
+    content = _OLD_PAGE_HEADER.sub("", content)
+    return remove_article_notes(_OCR_NOTE_LINE.sub("", content).splitlines())
+
+
+def _exclude_division_heading(body: list[str], *, preamble: bool = False) -> list[str]:
+    """A numbered chapter and its uppercase title belong to the next division."""
+    if not any(re.match(r"^(?:#{1,3} +)?(?:CHAPT *ER|TITLE|S[ER]CTION)\b", line) for line in body[-12:]):
+        return body
+    for i in range(max(1, len(body) - 12), len(body) - 1):
+        if not body[i-1].endswith("," if preamble else "."):
+            continue
+        heading = " ".join(line.lstrip("# ") for line in body[i:])
+        if re.fullmatch(
+            r"(?:CHAPT *ER|TITLE|S[ER]CTION) +(?:[IVXLCDM]+|\d{1,2}) +[A-Z][A-Z0-9 ,()'’\-\xad]{5,}"
+            r"(?: Sect[i ]on \d{1,2} [A-Z][a-z -]{4,60}(?: A\. [A-Z][a-z -]{3,50})?)?", heading,
+        ) and not _find_quoted_regions("\n".join(body)):
+            return body[:i]
+    return body
+
 
 def _pdf_classify_recital(text: str) -> str | None:
     """Short recital → subtype='subheading' (same rule as html extractor)."""
     if len(text.strip()) <= 30:
         return "subheading"
     return None
-
-
-def _pdf_strip_recital_tail(text: str) -> str:
-    return _PDF_RECITAL_TAIL_OJ_RE.sub("", text).rstrip()
 
 
 def _repair_interleaved_article_markers(lines: list[str]) -> list[str]:
@@ -1071,7 +1266,7 @@ def _repair_embedded_operative_markers(lines: list[str]) -> list[str]:
                 repaired.append(pending_initial_article_tail)
                 pending_initial_article_tail = None
             prefix = line[:formula.start()].strip()
-            if prefix:
+            if prefix and not re.fullmatch(r"#{1,3}", prefix):
                 repaired.append(prefix)
             repaired.append(formula.group("formula").strip())
             raw_suffix = line[formula.end():]
@@ -1347,6 +1542,134 @@ def _repair_displaced_operative_block(lines: list[str]) -> list[str]:
     return remaining[:insertion_index] + block + remaining[insertion_index:]
 
 
+_SPACED_WHEREAS_OPENER_RE = re.compile(
+    r"^(?P<lead>[ \t]*(?:-[ \t]+)?)"
+    r"\((?P<inner>[ \t]*\d{1,3}(?:[ \t]+\d){0,2}[ \t]*)\)"
+    r"(?P<rest>[ \t]*Whereas\b.*)$"
+)
+# Recitals end at the (upper-case) enacting formula or the first article heading.
+_RECITAL_ZONE_END_RE = re.compile(
+    r"^[ \t]*(?:#{1,3}[ \t]+)?(?:HAS|HAVE)[ \t]+(?:ADOPTED|DECIDED|AGREED)\b"
+    r"|^[ \t]*#{1,3}[ \t]+(?:Sole[ \t]+)?Article\b"
+)
+
+
+def _normalize_spaced_whereas_numbers(text: str) -> str:
+    """Remove spacing inside the number of numbered "Whereas" opener lines.
+
+    Only lines of the form ``[- ](  n  ) Whereas ...`` before the enacting
+    formula are touched; the bullet and everything after ``)`` are kept
+    verbatim. Digits split by spaces (``( 1 1 )``) are joined only when the
+    result continues the sequence of preceding Whereas openers.
+    """
+    lines = text.split("\n")
+    previous: int | None = None
+    for index, line in enumerate(lines):
+        if _RECITAL_ZONE_END_RE.match(line):
+            break
+        match = _SPACED_WHEREAS_OPENER_RE.match(line)
+        if not match:
+            continue
+        inner = match.group("inner")
+        digits = inner.split()
+        number = int("".join(digits))
+        if len(digits) > 1 and (previous is None or number != previous + 1):
+            continue  # uncorroborated split digits: abstain
+        previous = number
+        if inner != "".join(digits):
+            lines[index] = f"{match.group('lead')}({''.join(digits)}){match.group('rest')}"
+    return "\n".join(lines)
+
+
+_WRAPPED_PARAGRAPH_REFERENCE = re.compile(
+    r"^\(\s*\d+\s*\)\s+(?:and Article \d|to \(\s*\d+\s*\) shall apply)",
+)
+_PDF_PARAGRAPH = re.compile(r"^(?:- +)?(\d{1,2}) *\. +(?=\S)")
+_PDF_POINT = re.compile(r"^(?:- +)?\( *([a-z]) *\)(?: +(?=\S)|$)")
+
+
+def _normalize_pdf_list_markers(body: list[str], *, points: bool) -> list[str]:
+    """Recognise Docling list bullets only alongside consecutive siblings."""
+    if _find_quoted_regions("\n".join(body)):
+        return body
+    numbered = [(i, m) for i, line in enumerate(body) if (m := _PDF_PARAGRAPH.match(line))]
+    if len(numbered) >= 2 and all(int(m[1]) == n for n, (_, m) in enumerate(numbered, 1)):
+        for i, _ in numbered:
+            body[i] = body[i].removeprefix("- ").lstrip()
+    if points:
+        letters = [(i, m) for i, line in enumerate(body) if (m := _PDF_POINT.match(line))]
+        if [m[1] for _, m in letters[:2]] == ["a", "b"]:
+            for i, match in letters:
+                body[i] = (f"({match[1]}) " + body[i][match.end():]).rstrip()
+    return body
+
+
+_ARTICLE_LINE = re.compile(r"(?P<prefix>#{1,3}\s+)?Article\s+(\d{1,3})\s*\.?")
+_DAMAGED_HEADING = re.compile(
+    r"(?P<prefix>#{1,3}\s+)?Article(?:\s*\.\s*(\d{1,3})|\s+(\d{1,2}\s+\d))"
+)
+
+
+def _repair_garbled_article_headings(lines: list[str]) -> None:
+    """Require consecutive printed neighbours on both sides of damaged headings."""
+    if not any(
+        _DAMAGED_HEADING.fullmatch(s.strip()) or damaged_article_number(s.strip().lstrip("# ")) is not None
+        for s in lines
+    ):
+        return
+    regions = _find_quoted_regions("\n".join(lines))
+    previous: int | None = None
+    prefix = ""
+    pending: list[tuple[int, int]] = []
+    offset = 0
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        start = offset + len(line) - len(line.lstrip())
+        offset += len(line) + 1
+        if _is_in_quoted_region(start, regions):
+            continue
+        if re.match(r"^(?:#{1,3}\s+)?(?:ANNEX(?:ES)?\b|Done at\b)", stripped):
+            break
+        if not re.match(r"^(?:#{1,3}\s+)?(?:Sole\s+)?Art", stripped):
+            continue
+        clean = _ARTICLE_LINE.fullmatch(stripped)
+        damaged = _DAMAGED_HEADING.fullmatch(stripped)
+        label = stripped.lstrip("# ")
+        marker = stripped[:len(stripped) - len(label)]
+        number = damaged_article_number(label)
+        if not clean and not damaged and number is None:
+            if re.fullmatch(r"(?:Sole\s+)?Article[.\s\d]*[a-z]?[.:]?", label):
+                previous = None
+                pending.clear()
+            continue
+        following = next((
+            lines[j].strip() for j in range(index + 1, len(lines)) if lines[j].strip()
+        ), "")
+        if _WRAPPED_PARAGRAPH_REFERENCE.match(following):
+            continue
+        if clean:
+            current = int(clean[2])
+            if previous is not None and marker == prefix and current == previous + len(pending) + 1:
+                for pos, value in pending:
+                    lines[pos] = f"{prefix}Article {value}"
+            previous, prefix = current, marker
+            pending.clear()
+            continue
+        # The OCR label can be damaged on consecutive lines. Split numbers
+        # still require clean neighbours immediately on both sides.
+        if damaged:
+            number = int("".join((damaged[2] or damaged[3]).split()))
+        if (
+            previous is None or marker != prefix or number is None
+            or number != previous + len(pending) + 1 or len(pending) >= 4
+            or pending and (damaged or _DAMAGED_HEADING.fullmatch(lines[pending[-1][0]].strip()))
+        ):
+            previous = None
+            pending.clear()
+            continue
+        pending.append((index, number))
+
+
 def _parse_legislative_markdown(
     text: str,
     *,
@@ -1355,6 +1678,8 @@ def _parse_legislative_markdown(
     include_annexes: bool,
     article_granularity: str = "article",
     language: str = "eng",
+    final_amendment: bool = False,
+    legacy_journal: bool = False,
 ) -> list[dict]:
     """Parse Docling markdown output into legislative text units.
 
@@ -1388,7 +1713,14 @@ def _parse_legislative_markdown(
                 rf"({identifier})[ \t]*(?=\n|$)",
                 r"\1 \2", text,
             )
+    if language == "eng":
+        legacy_journal = legacy_journal or "Official Journal of the European Communities" in text
+        text = _strip_legacy_page_headers(text)
+        text = _normalize_spaced_whereas_numbers(text)
+    legacy_council = legacy_journal and "THE COUNCIL OF THE EUROPEAN" in text
     lines = text.split("\n")
+    if language == "eng":
+        _repair_garbled_article_headings(lines)
     lines = _repair_interleaved_article_markers(lines)
     lines = _repair_embedded_operative_markers(lines)
     tail_annex_re = re.compile(
@@ -1437,6 +1769,11 @@ def _parse_legislative_markdown(
     lines = _repair_displaced_operative_block(lines)
     repaired_text = "\n".join(lines)
     quoted_regions = _find_quoted_regions(repaired_text)
+    if final_amendment and quoted_regions:
+        start, end = quoted_regions[-1]
+        entry = _ENTRY_INTO_FORCE.search(repaired_text, start)
+        if entry and end == len(repaired_text):
+            quoted_regions[-1] = (start, entry.start())
     line_offsets: list[int] = []
     offset = 0
     for line in lines:
@@ -1519,8 +1856,12 @@ def _parse_legislative_markdown(
         whereas_marker_re = native.compile(native.recital_marker + r"\s*:?\s*$")
         whereas_line_re = native.compile(native.recital_start)
 
-    def _flush_recital():
+    def _flush_recital(*, before_enactment: bool = False):
         nonlocal current_recital
+        if current_recital is not None:
+            current_recital["_body"] = _clean_oj_lines(
+                current_recital["_body"], before_enactment=before_enactment,
+            )
         _flush(current_recital, units, include_recitals)
         current_recital = None
 
@@ -1528,7 +1869,9 @@ def _parse_legislative_markdown(
         """Flush an article: apply sub-article splitter at the configured granularity."""
         if art is None or not include_articles:
             return
-        body = art.get("_body", [])
+        body = _clean_oj_lines(art.get("_body", []))
+        if language == "eng" and article_granularity != "article":
+            body = _normalize_pdf_list_markers(body, points=article_granularity == "point")
         title = art.get("title")
         number = art.get("number")
         if body or title or number:
@@ -1655,7 +1998,7 @@ def _parse_legislative_markdown(
             seen_enacting_formula = True
             if in_recital_zone or current_recital is not None:
                 in_recital_zone = False
-                _flush_recital()
+                _flush_recital(before_enactment=True)
             continue
 
         art_match = art_heading_re.match(stripped) or art_bare_re.match(stripped)
@@ -1701,8 +2044,10 @@ def _parse_legislative_markdown(
                 art_match = None
             elif art_match and after and re.match(r"^[.,;:\-–—\|]+$", after):
                 after = ""
-            if art_match and after and re.match(
-                r"(?:\([a-z0-9]+\)|of |to |the |is |shall |and |in |for |or |"
+            if art_match and not native and _ARTICLE_REFERENCE.match(after):
+                art_match = None
+            elif art_match and after and re.match(
+                r"(?:\(\s*[a-z0-9]+\s*\)|of |to |the |is |shall |and |in |for |or |"
                 r"which |has |was |provides |referred |by |from |with |under |"
                 r"concerning |thereof\b|,)",
                 after,
@@ -1732,6 +2077,8 @@ def _parse_legislative_markdown(
                         next_text = continuation[1]
                 if next_text and (
                     next_text[0].islower()
+                    or (not native and _ARTICLE_REFERENCE.match(next_text))
+                    or (language == "eng" and _WRAPPED_PARAGRAPH_REFERENCE.match(next_text))
                     or re.match(r"^\(\d+\)\s*(?:of\b|thereof)", next_text)
                     or next_text.startswith("thereof")
                 ):
@@ -1740,7 +2087,21 @@ def _parse_legislative_markdown(
 
         if art_match:
             in_recital_zone = False
+            if (
+                language == "eng" and legacy_journal and current_recital
+                and stripped == "## Article 1"
+            ):
+                current_recital["_body"] = _exclude_division_heading(
+                    current_recital["_body"], preamble=True,
+                )
             _flush_recital()
+            if (
+                language == "eng" and legacy_journal and current_article
+                and _ARTICLE_LINE.fullmatch(stripped)
+                and str(current_article["number"]).isdigit()
+                and int(art_match.group(1)) == int(current_article["number"]) + 1
+            ):
+                current_article["_body"] = _exclude_division_heading(current_article["_body"])
             _flush_article(current_article)
             _flush(current_annex, units, include_annexes)
             current_annex = None
@@ -1773,6 +2134,18 @@ def _parse_legislative_markdown(
 
         elif current_article is not None:
             current_article["_body"].append(stripped)
+
+        elif (
+            language == "eng" and current_recital is not None
+            and current_recital["_body"][-1].endswith(";")
+            and (stripped == "whereas" or stripped.startswith("whereas "))
+            and (
+                stripped == "whereas" or in_recital_zone or legacy_council
+                or any(" whereas " in line for line in current_recital["_body"])
+            )
+        ):
+            # A lowercase conjunction can occupy its own text-layer fragment.
+            current_recital["_body"].append(stripped)
 
         elif whereas_marker_re.match(stripped):
             _flush_recital()
@@ -1873,7 +2246,7 @@ def _flush(item: dict | None, units: list[dict], include: bool) -> None:
     del item["_body"]
     # For recitals: strip trailing OJ footnote anchors and classify short ones.
     if item.get("type") == "recital" and item["text"]:
-        item["text"] = _pdf_strip_recital_tail(item["text"])
+        item["text"] = strip_oj_notes(item["text"])
         item["subtype"] = _pdf_classify_recital(item["text"])
         if sum(character.isalpha() for character in item["text"]) < 3:
             return
@@ -1903,11 +2276,11 @@ def _clean_pdf_artifacts(text: str) -> str:
     if commission_match and len(text) - commission_match.start() < 200:
         text = text[:commission_match.start()].rstrip()
 
-    # Remove OJ footnote references at end: "( 1 ) OJ L 181, ..."
-    text = re.sub(r"\(\s*\d+\s*\)\s*OJ\s+(?:No\s+)?L\s+\d+.*$", "", text, flags=re.DOTALL).rstrip()
-
     # Remove "EN Official Journal..." page headers that leak into text.
-    text = re.sub(r"\b\d+\.\s*\d+\.\s*\d+\s+EN\s+Official Journal\b.*?\d+/\d+", "", text).strip()
+    text = re.sub(
+        rf"\b{_OJ_DATE} EN Official Journal of the European (?:Union|Communities) {_OJ_PAGE}\b",
+        "", text,
+    ).strip()
 
     # Remove standalone page markers.
     text = re.sub(r"^\s*L\s+\d+/\d+\s*$", "", text, flags=re.MULTILINE).strip()

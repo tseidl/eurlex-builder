@@ -131,10 +131,111 @@ def test_spanish_columns_recover_recitals_and_correct_article_membership(fake_pd
     assert pdf.extract_pdf_full_text(b"%PDF-fixture") == source
 
 
-def test_right_column_recital_continuation_is_not_partially_reordered(fake_pdf):
-    page = PAGES["31983D0142-eng-p1"]
+CONTINUED = "31983D0142-eng-p1"
+CONTINUED_ORDER = ("head", "left", "preamble", "operative", "notes")
+
+
+def _text(line: dict) -> str:
+    return "".join(span["text"] for span in line["spans"]).strip()
+
+
+def _stream(page: dict) -> list[dict]:
+    return [
+        line for block in page["blocks"] if block["type"] == 0
+        for line in block["lines"] if _text(line)
+    ]
+
+
+def _continued_parts(page: dict) -> dict[str, list[dict]]:
+    """Split the real page geometry into title, column runs and bottom notes."""
+    lines = _stream(page)
+    body = [line for line in lines if line["bbox"][1] >= 250]
+    return {
+        "head": [line for line in lines if line["bbox"][1] < 250],
+        "left": [line for line in body if line["bbox"][2] < 400 and line["bbox"][1] < 910],
+        "preamble": [line for line in body if line["bbox"][0] > 400 and line["bbox"][1] < 600],
+        "operative": [line for line in body if line["bbox"][0] > 400 and line["bbox"][1] >= 600],
+        "notes": [line for line in body if line["bbox"][2] < 400 and line["bbox"][1] >= 910],
+    }
+
+
+def _restream(page: dict, lines: list[dict]) -> dict:
+    """Keep the text layer consistent with a test-only geometry stream order."""
+    return {**page, "raw_text": "\n".join(map(_text, lines)),
+            "blocks": [{"type": 0, "lines": [line]} for line in lines]}
+
+
+def test_right_column_recital_continuation_reads_complete_left_then_right(fake_pdf):
+    page = PAGES[CONTINUED]
     source = fake_pdf([page])
-    assert prepare_pymupdf_structure(b"%PDF-fixture", source, "eng") == (source, {})
+    text, changes = prepare_pymupdf_structure(b"%PDF-fixture", source, "eng")
+    assert changes == {"preamble_columns": [1]}
+    lines = text.splitlines()
+    # A permutation of the original lines: nothing lost, added, merged or edited.
+    assert sorted(lines) == sorted(line.strip() for line in source.splitlines() if line.strip())
+    assert Counter(text.split()) == Counter(source.split())
+    assert text.count("­") == source.count("­")
+    parts = _continued_parts(page)
+    assert lines == [_text(line) for key in CONTINUED_ORDER for line in parts[key]]
+
+    def at(fragment: str) -> int:
+        return next(i for i, line in enumerate(lines) if fragment in line)
+
+    anchors = [
+        "COMMISSION DECISION", "THE COMMISSION OF THE EUROPEAN", "Whereas the Commission, pursuant",
+        "Whereas the French Republic has requested", "Whereas, for the early years",
+        "Whereas the Advisory Committee", "HAS ADOPTED THIS DECISION", "commemorating war dead",
+        "OJ No L 94",
+    ]
+    assert [at(a) for a in anchors] == sorted(at(a) for a in anchors)
+    assert at("expired on 31 December 1981 and the rele") + 1 == at("vant authorization need not")
+    assert at("members of this Decision") + 1 == at("HAS ADOPTED THIS DECISION")
+    # Fragments on jittering baselines keep their stream (reading) order.
+    row = lines.index("Sixth")
+    assert lines[row:row + 6] == ["Sixth", "Directive,", "authorizations", "should", "be", "granted"]
+    assert at("points 2 and") + 1 == at("of Annex F, are approximate figures")
+    assert lines[-len(parts["notes"]):] == [_text(line) for line in parts["notes"]]
+    recitals = [u["text"] for u in parse(text) if u["type"] == "recital"]
+    assert any(
+        "Whereas the French Republic has requested" in r and "vant authorization need not" in r
+        for r in recitals
+    )
+    assert pdf.extract_pdf_full_text(b"%PDF-fixture") == source
+
+
+@pytest.mark.parametrize("variation", [
+    "already_left_first", "central_body_line", "row_interleaved", "complete_left_column",
+    "single_column", "wrong_language", "quoted",
+])
+def test_continued_columns_stay_quiet_without_clear_evidence(fake_pdf, variation):
+    page = copy.deepcopy(PAGES[CONTINUED])
+    parts = _continued_parts(page)
+    language = "eng"
+    if variation == "already_left_first":
+        page = _restream(page, [line for key in CONTINUED_ORDER for line in parts[key]])
+    elif variation == "central_body_line":
+        parts["left"][11]["bbox"][2] = parts["preamble"][0]["bbox"][2]
+    elif variation == "row_interleaved":
+        rows = itertools.zip_longest(parts["left"], parts["preamble"] + parts["operative"])
+        page = _restream(page, parts["head"] + [x for row in rows for x in row if x] + parts["notes"])
+    elif variation == "complete_left_column":
+        parts["left"][-1]["spans"][-1]["text"] += "."
+        page = _restream(page, _stream(page))
+    elif variation == "single_column":
+        for line in _stream(page):
+            line["bbox"] = [0, line["bbox"][1], page["width"], line["bbox"][3]]
+    elif variation == "wrong_language":
+        language = "spa"
+    else:
+        page["raw_text"] = "Replacement wording: ‘\n" + page["raw_text"] + "\n’."
+        page["blocks"].insert(0, {"type": 0, "lines": [
+            {"bbox": [50, 0, 530, 10], "spans": [{"text": "Replacement wording: ‘", "size": 10}]},
+        ]})
+        page["blocks"].append({"type": 0, "lines": [
+            {"bbox": [50, 1000, 55, 1010], "spans": [{"text": "’.", "size": 10}]},
+        ]})
+    source = fake_pdf([page])
+    assert prepare_pymupdf_structure(b"%PDF-fixture", source, language) == (source, {})
 
 
 @pytest.mark.parametrize("variation", ["source_mismatch", "geometry_mismatch", "no_gutter", "wrong_language"])
@@ -407,3 +508,190 @@ def test_small_recital_label_is_not_mistaken_for_a_footnote_anchor(next_text):
 def test_annex_after_correlation_table_survives_page_header_and_numbering_gap():
     units = parse("Article 1\nThe rule.\nDone at Brussels, 1 January 2020.\nANNEX II\nCorrelation table\nArticle 1\nArticle 2\nAnnex IV\nEN\nL 351/32\nOfficial Journal of the European Union\n20.12.2012\nArticle 1\nSubstantive content on the next page.")
     assert [u["number"] for u in units if u["type"] == "annex"] == ["II", "IV"]
+
+
+@pytest.mark.parametrize("articles", [True, False])
+@pytest.mark.parametrize("variant", ["confirmed", "missing", "different_digit", "changed_context"])
+def test_docling_merged_recital_requires_same_pdf_continuation(fake_pdf, monkeypatch, articles, variant):
+    source = fake_pdf([PAGES[CONTINUED]])
+    layer, _ = prepare_pymupdf_structure(b"%PDF-fixture", source, "eng")
+    expected = [u for u in parse(layer) if u["type"] == "recital"]
+    first, second, third, fourth = [u["text"] for u in expected]
+    split = second.index("vant authorization")
+    displaced = second[split:]
+    if variant == "missing":
+        displaced = ""
+    if variant == "different_digit":
+        displaced = displaced.replace("28", "29")
+    if variant == "changed_context":
+        first += " Additional text."
+    md = "\n\n".join([
+        "Having regard to the Treaty, " + displaced, first, second[:split] + third, fourth,
+        "HAS ADOPTED THIS DECISION:", "## Article 1", "Docling article text.",
+        "## ANNEX I", "Docling annex text.",
+    ])
+
+    def convert(*args, out_metadata):
+        out_metadata.update(pdf_backend="docling", markdown=md, pdf_text_layer=source)
+        return md
+
+    monkeypatch.setattr(pdf, "extract_pdf_markdown", convert)
+    meta = {}
+    actual = pdf.PdfExtractor().extract(
+        "31983D0142", b"%PDF-fixture", out_metadata=meta, include_articles=articles,
+    )
+    assert meta["markdown"] == md and meta["pdf_text_layer"] == source
+    assert actual[-1]["text"] == "Docling annex text."
+    assert [u["text"] for u in actual if u["type"] == "article"] == (
+        ["Docling article text."] if articles else []
+    )
+    if variant == "confirmed":
+        assert [u["text"] for u in actual if u["type"] == "recital"] == [
+            pdf._clean_pdf_artifacts(u["text"]) for u in expected
+        ]
+        assert meta["pdf_layout_changes"] == {"preamble_columns": [1]}
+        work = {"content_source": "cellar_pdf_eng"}
+        Pipeline._apply_pdf_provenance(work, meta)
+        assert work["content_source"] == "cellar_pdf_eng__pymupdf_recitals"
+    else:
+        assert len([u for u in actual if u["type"] == "recital"]) == 3
+        assert "pdf_representation_repair" not in meta
+        assert "pdf_layout_changes" not in meta
+
+
+@pytest.mark.parametrize("header", [
+    "88\nOfficial Journal of the European Communities",
+    "Official Journal of the European Communities\n89",
+    "23 . 11 . 95\n1 EN\nI\nOfficial Journal of the European Communities\nNo L 281/37",
+])
+def test_older_headers_do_not_interrupt_recital_prose(header):
+    units = parse(f"Whereas the provisions under\n\n{header}\nwhich the Commission acts apply;")
+    assert units[0]["text"] == "Whereas the provisions under which the Commission acts apply;"
+
+
+def test_1962_unnumbered_recitals_span_the_gutter(fake_pdf):
+    page, _ = json.loads((FIXTURES / "english-columns.json").read_text())
+    source = fake_pdf([page])
+    view, changes = prepare_pymupdf_structure(b"%PDF-fixture", source, "eng")
+    assert changes == {"preamble_columns": [1]}
+    assert Counter(view.split()) == Counter(source.split())
+    recitals = parse(view)
+    assert [r["number"] for r in recitals] == list(map(str, range(1, 13)))
+    assert recitals[5]["text"].startswith("Whereas it may be in the interest of undertakings")
+    assert "know whether any agreements" in recitals[5]["text"]
+    assert recitals[6]["text"].startswith("Whereas, in order to secure uniform application")
+    assert recitals[-1]["text"].endswith("unlimited jurisdiction in respect of decisions under")
+
+
+@pytest.mark.parametrize("backend", ["pymupdf", "docling"])
+def test_1995_page_with_recitals_and_articles_reads_each_band_separately(fake_pdf, monkeypatch, backend):
+    _, page = json.loads((FIXTURES / "english-columns.json").read_text())
+    source = fake_pdf([page])
+
+    def convert(*args, out_metadata):
+        text = source if backend == "pymupdf" else page["markdown"]
+        out_metadata.update(pdf_backend=backend, markdown=text, pdf_text_layer=source)
+        return text
+
+    monkeypatch.setattr(pdf, "extract_pdf_markdown", convert)
+    meta = {}
+    actual = pdf.PdfExtractor().extract(
+        "31995L0046", b"%PDF-fixture", article_granularity="point", out_metadata=meta,
+    )
+    assert [u["number"] for u in actual if u["type"] == "recital"] == ["70", "71", "72"]
+    assert "performance of a contract concluded" in actual[0]["text"]
+    assert actual[1]["text"].lstrip("- ").startswith("(71) Whereas")
+    assert [u["point_letter"] for u in actual if u.get("point_letter")] == list("abcde")
+    processing = [u for u in actual if "means, such as collection" in u["text"]]
+    assert [(u["number"], u["point_letter"]) for u in processing] == [("2", "b")]
+    assert meta["pdf_text_layer"] == source
+    if backend == "docling":
+        assert meta["pdf_representation_repair"] == "pymupdf_columns"
+        assert Counter(meta["markdown"].splitlines()) == Counter(page["markdown"].splitlines())
+    else:
+        assert meta["pdf_layout_changes"] == {"preamble_columns": [1], "operative_columns": [1]}
+        assert Counter(meta["markdown"].split()) == Counter(source.split())
+
+
+def _legacy_pages(celex: str) -> list[dict]:
+    """Replay the OCR line boxes without depending on fonts or block grouping."""
+    records = json.loads((FIXTURES / "legacy-columns.json").read_text())
+    pages = []
+    for page in records[celex]["pages"].values():
+        lines = [
+            {"bbox": box, "spans": [{"text": text, "size": 10}]}
+            for *box, text in page["lines"]
+        ]
+        pages.append({
+            "width": page["width"], "height": page["height"],
+            "raw_text": "\n".join(line[-1] for line in page["lines"]),
+            "blocks": [{"type": 0, "lines": lines}],
+        })
+    return pages
+
+
+def _legacy_units(fake_pdf, monkeypatch, celex):
+    source = fake_pdf(_legacy_pages(celex))
+    meta = {"pdf_backend": "pymupdf", "markdown": source}
+    monkeypatch.setattr(pdf, "extract_pdf_markdown", lambda *a, **kw: source)
+    units = pdf.PdfExtractor().extract(celex, b"%PDF-fixture", out_metadata=meta)
+    assert Counter(filter(None, source.splitlines())) == Counter(filter(None, meta["markdown"].splitlines()))
+    assert meta["pdf_layout_changes"]["preamble_columns"] == [1]
+    articles = {u["number"]: u["text"] for u in units if u["type"] == "article"}
+    assert len(articles) == sum(u["type"] == "article" for u in units)
+    return [u["text"] for u in units if u["type"] == "recital"], articles, meta
+
+
+def test_1987_last_article_before_signature_and_annex(fake_pdf, monkeypatch):
+    recitals, articles, meta = _legacy_units(fake_pdf, monkeypatch, "31987L0601")
+    assert len(recitals) == 8
+    assert recitals[0].startswith("Whereas more flexible procedures")
+    assert recitals[3].startswith("Whereas, by virtue of Article 189")
+    assert list(articles) == list(map(str, range(1, 14)))
+    assert articles["11"].endswith("which they adopt for the application of this Directive.")
+    assert articles["12"].endswith("submitted by 1 November 1989 .")
+    assert articles["13"] == "This Directive is addressed to the Member States."
+    assert meta["pdf_layout_changes"]["operative_columns"] == [2, 3, 4, 5]
+
+
+def test_1991_preamble_and_wrapped_reference_before_article_10(fake_pdf, monkeypatch):
+    recitals, articles, _ = _legacy_units(fake_pdf, monkeypatch, "31991L0629")
+    assert len(recitals) == 7
+    assert recitals[6].endswith("complete this task successfully,")
+    assert "Whereas" not in articles["2"]
+    assert list(articles) == list(map(str, range(1, 13)))
+    assert articles["9"].endswith("procedure laid down in Article 10 .")
+    assert articles["10"].endswith("decided against the measures by a simple majority.")
+
+
+def test_customs_code_definitions_titles_and_final_amendment(fake_pdf, monkeypatch):
+    recitals, articles, meta = _legacy_units(fake_pdf, monkeypatch, "31992R2913")
+    assert len(recitals) == 8
+    assert "implementation of common agricultural" in recitals[2]
+    assert list(articles)[:8] == list(map(str, range(54, 62)))
+    assert articles["59"].endswith("the customs declaration is invalidated.")
+    assert "products of sea-fishing" in articles["188"]
+    assert list(articles)[-2:] == ["252", "253"]
+    assert articles["252"].endswith("(c) Articles 7 and 11 are hereby repealed.")
+    assert articles["253"].startswith("This Regulation shall enter into force")
+    assert meta["pdf_layout_changes"]["final_amendment"] == [5]
+    view = meta["markdown"]
+    assert view.index("'Import duties' means") < view.index("'Export duties' means")
+
+
+@pytest.mark.parametrize("damage", ["signature", "point", "binding", "entry", "open"])
+def test_unclosed_quote_needs_independent_proof_of_commencement(fake_pdf, damage):
+    pages = _legacy_pages("31992R2913")
+    last = pages[-1]
+    original = {
+        "signature": "Done at", "point": "(c)", "binding": "This Regulation shall be binding",
+        "entry": "This Regulation shall enter", "open": "'(a)",
+    }[damage]
+    for line in last["blocks"][0]["lines"]:
+        span = line["spans"][0]
+        span["text"] = span["text"].replace(original, "'(x)" if damage == "open" else "other")
+    last["raw_text"] = last["raw_text"].replace(original, "'(x)" if damage == "open" else "other")
+    source = fake_pdf(pages)
+    view, changes = prepare_pymupdf_structure(b"%PDF-fixture", source, "eng")
+    assert view.endswith(last["raw_text"])
+    assert "final_amendment" not in changes

@@ -1,4 +1,4 @@
-"""Corroborated repair of a single delayed Docling article heading."""
+"""Same-PDF checks for delayed Docling headings and misplaced passages."""
 
 from __future__ import annotations
 
@@ -143,3 +143,131 @@ def repair_docling_heading(
         ):
             return decline("article_body_mismatch")
     return candidate, {"status": "repaired", "number": str(number)}
+
+
+_NUMBERED_HEADING = re.compile(r"(?m)^#{1,3} +Article +(\d{1,3}) *$")
+
+
+def has_reversed_headings(markdown: str) -> bool:
+    numbers = [int(n) for n in _NUMBERED_HEADING.findall(markdown)]
+    return any(b < a for a, b in zip(numbers, numbers[1:]))
+
+
+def repair_docling_pages(markdown: str, pages: dict[int, str]) -> tuple[str, list[int]]:
+    """Move intact lines only when they account for an entire printed page.
+
+    Anchor on two or more consecutive article headings. A single missing
+    word, ambiguous line or quotation rules out the page.
+    """
+    lines = markdown.split("\n")
+    slots = [i for i, line in enumerate(lines) if line.strip()]
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line) + 1)
+    regions = _find_quoted_regions(markdown)
+    stop = next((i for i, slot in enumerate(slots) if re.match(
+        r"^(?:#{1,3} +)?(?:ANNEX(?:ES)?\b|Done at\b)", lines[slot].strip(),
+    )), len(slots))
+    slots = slots[:stop]
+    # Docling can add an ordered-list prefix to lettered points. Ignore it
+    # only in the comparison. Preserve the actual Markdown lines.
+    keys = [_normalize(re.sub(
+        r"^\d+\.\s+(?=\( *[a-z] *\))", "", lines[i],
+    )).replace("—", "") for i in slots]
+    headings = [(i, int(m[1])) for i, slot in enumerate(slots)
+                if (m := _NUMBERED_HEADING.fullmatch(lines[slot].strip()))]
+    repaired: list[int] = []
+    previous_end = 0
+    for page, source in pages.items():
+        numbers = [int(n) for n in re.findall(r"(?m)^Article (\d{1,3})$", source)]
+        if len(numbers) < 2 or any(b != a + 1 for a, b in zip(numbers, numbers[1:])):
+            continue
+        anchors = [i for i, number in headings if number in numbers]
+        if len(anchors) != len(numbers):
+            continue
+        ref = _normalize(source).replace("—", "")
+        first, end = anchors[0], anchors[-1] + 1
+        while first and keys[first-1] and keys[first-1] in ref:
+            first -= 1
+        while end < len(keys) and keys[end] and keys[end] in ref:
+            end += 1
+        if (
+            first < previous_end or sum(map(len, keys[first:end])) != len(ref)
+            or "".join(keys[first:end]) == ref
+            or any("|" in lines[i] for i in slots[first:end])
+            or any(x < offsets[slots[end-1]+1] and y > offsets[slots[first]] for x, y in regions)
+        ):
+            continue
+        remaining = set(range(first, end))
+        order = []
+        while remaining:
+            matches = [i for i in remaining if ref.startswith(keys[i])]
+            if len(matches) != 1:
+                break
+            i = matches[0]
+            order.append(i)
+            remaining.remove(i)
+            ref = ref[len(keys[i]):]
+        if remaining or ref:
+            continue
+        moved = [lines[slots[i]] for i in order]
+        if [int(m[1]) for line in moved if (m := _NUMBERED_HEADING.fullmatch(line.strip()))] != numbers:
+            continue
+        for i, line in zip(slots[first:end], moved):
+            lines[i] = line
+        previous_end = end
+        repaired.append(page)
+    return "\n".join(lines), repaired
+
+
+def repair_docling_columns(markdown: str, pages: dict[int, str]) -> tuple[str, list[int]]:
+    """Move a single Docling line across a boundary only on a verified column page.
+
+    Require a unique, contiguous match for the *entire* reordered passage,
+    including an unchanged line at each end. Keep Docling's text and formatting.
+    """
+    if not pages or _find_quoted_regions(markdown):
+        return markdown, []
+    lines = markdown.split("\n")
+    slots = [i for i, line in enumerate(lines) if line.strip()]
+    stop = next((i for i, slot in enumerate(slots) if re.match(
+        r"^(?:#{1,3}\s+)?(?:ANNEX(?:ES)?\b|Done at\b)", lines[slot].strip(),
+    )), len(slots))
+    slots = slots[:stop]
+    keys = [_normalize(lines[i]).replace("—", "") for i in slots]
+    marker = re.compile(r"^(?:Article\d+$|\(\d+\)Whereas)")
+    repaired: list[int] = []
+    for page, source in pages.items():
+        ref = _normalize(source).replace("—", "")
+        for i in range(1, len(keys) - 1):
+            # Removing the misplaced line must also close a gap in its old location.
+            if (
+                len(keys[i]) < 80 or ref.count(keys[i]) != 1
+                or keys[i-1] + keys[i+1] not in ref
+            ):
+                continue
+            targets = []
+            for j in range(max(1, i - 12), min(len(keys) - 1, i + 13)):
+                start, end = sorted((i, j))
+                if i == j or not any(marker.match(k) for k in keys[start:end+1]):
+                    continue
+                if any("|" in lines[s] for s in slots[start-1:end+2]):
+                    continue
+                order = list(range(start, end + 1))
+                order.insert(j - start, order.pop(i - start))
+                candidate = keys[start-1] + "".join(keys[k] for k in order) + keys[end+1]
+                if (
+                    min(len(keys[start-1]), len(keys[end+1])) >= 12
+                    and ref.count(candidate) == 1
+                    and "".join(keys[start-1:end+2]) not in ref
+                ):
+                    targets.append((start, end, order))
+            if len(targets) == 1:
+                start, end, order = targets[0]
+                keys[start:end+1] = [keys[k] for k in order]
+                reordered = [lines[slots[k]] for k in order]
+                for slot, text in zip(slots[start:end+1], reordered):
+                    lines[slot] = text
+                if page not in repaired:
+                    repaired.append(page)
+    return "\n".join(lines), repaired

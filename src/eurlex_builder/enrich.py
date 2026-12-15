@@ -230,12 +230,12 @@ def enrich_database(
     parallel: bool = False,
     max_workers: int = 4,
     force: bool = False,
-) -> None:
-    """Enrich all documents in a DuckDB database with additional SPARQL metadata."""
+) -> int:
+    """Enrich the database and return the number of failed requests."""
     import duckdb
     conn = duckdb.connect(db_path)
     try:
-        _enrich_database_inner(
+        return _enrich_database_inner(
             conn,
             categories=categories,
             parallel=parallel,
@@ -253,7 +253,7 @@ def _enrich_database_inner(
     parallel: bool,
     max_workers: int,
     force: bool,
-) -> None:
+) -> int:
     """Run enrichment with connection lifetime managed by the caller."""
     from tqdm import tqdm
 
@@ -299,7 +299,7 @@ def _enrich_database_inner(
 
     if not celex_ids:
         logger.info("All documents already enriched. Use --force to re-enrich.")
-        return
+        return 0
 
     logger.info("Enriching %d document(s) with categories: %s", len(celex_ids), ", ".join(sorted(categories)))
 
@@ -307,7 +307,7 @@ def _enrich_database_inner(
     test_query = _build_enrich_query("test", categories)
     if not test_query:
         logger.warning("No enrichment categories selected.")
-        return
+        return 0
 
     enriched_count = 0
     rel_count = 0
@@ -348,6 +348,7 @@ def _enrich_database_inner(
         "Enriched %d of %d document(s). Added %d relations, %d EuroVoc tags.",
         enriched_count, len(celex_ids), rel_count, ev_count,
     )
+    return len(celex_ids) - enriched_count
 
 
 def _save_enrichment(

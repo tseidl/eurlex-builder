@@ -498,7 +498,7 @@ def test_fresh_run_resets_only_selected_checkpoints(monkeypatch, tmp_path):
     )
 
     pipeline._run_impl(
-        run_id="run-id", resume=False, retry_failed=False,
+        run_id="run-id", resume=False,
     )
 
     checkpoint.reset_ids.assert_called_once_with(["32020R0001"])
@@ -546,7 +546,7 @@ def test_resume_limit_processes_bounded_subset_without_narrowing_selection(
     )
 
     pipeline._run_impl(
-        run_id="run-id", resume=True, retry_failed=False, limit=2,
+        run_id="run-id", resume=True, limit=2,
     )
 
     assert processed == ids[:2]

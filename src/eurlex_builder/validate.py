@@ -208,6 +208,13 @@ def _validate_connection(conn) -> list[dict[str, object]]:
                   AND document_type NOT IN ({_SUPPORTED_DOC_TYPE_SQL})""",
         ),
     ]
+    if "_extraction_settings" in tables:
+        checks.append((
+            "error", "mixed_extraction_settings",
+            """SELECT CASE WHEN count(DISTINCT settings_json) > 1
+                           THEN count(DISTINCT settings_json) ELSE 0 END
+               FROM _extraction_settings JOIN works USING (celex_id)""",
+        ))
     for severity, code, query in checks:
         count = conn.execute(query).fetchone()[0]
         if count:

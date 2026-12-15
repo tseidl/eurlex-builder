@@ -38,7 +38,10 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="Clear selected checkpoints and re-process those documents.",
     )
-    run_parser.add_argument("--retry-failed", action="store_true", help="Re-attempt previously failed documents.")
+    run_parser.add_argument(
+        "--retry-failed", action="store_true",
+        help="Resume pending and failed documents (also the default).",
+    )
     run_parser.add_argument(
         "--limit",
         type=_positive_int,
@@ -122,6 +125,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "run":
         if args.fresh and args.limit:
             run_parser.error("--limit cannot be combined with --fresh")
+        if args.fresh and args.retry_failed:
+            run_parser.error("--retry-failed cannot be combined with --fresh")
         _run(
             args.config,
             resume=not args.fresh,
@@ -221,6 +226,22 @@ def _translate(
         max_full_text_chars=max_full_text_chars,
         retry_rejected=retry_rejected,
     )
+    _warn_existing_exports(db_path)
+
+
+def _warn_existing_exports(db_path: str) -> None:
+    """Standalone commands cannot assume ownership of adjacent files."""
+    from pathlib import Path
+
+    from eurlex_builder.storage.export import TABLES
+
+    folder = Path(db_path).parent
+    if any((folder / f"{table}.{fmt}").exists() for table in TABLES for fmt in ("csv", "parquet")):
+        print(
+            "Existing Parquet/CSV files were not refreshed. Read the DuckDB database "
+            "for current data or refresh exports before using them.",
+            file=sys.stderr,
+        )
 
 
 def _enrich(db_path: str, *, select: list[str], parallel: bool, max_workers: int, force: bool) -> None:
@@ -229,26 +250,31 @@ def _enrich(db_path: str, *, select: list[str], parallel: bool, max_workers: int
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     from eurlex_builder.enrich import enrich_database
     categories = {"metadata", "relations", "eurovoc"} if "all" in select else set(select)
-    enrich_database(db_path, categories=categories, parallel=parallel,
-                    max_workers=max_workers, force=force)
+    failures = enrich_database(db_path, categories=categories, parallel=parallel,
+                               max_workers=max_workers, force=force)
+    _warn_existing_exports(db_path)
+    if failures:
+        print(f"Enrichment failed for {failures} document(s).", file=sys.stderr)
+        raise SystemExit(1)
 
 
 def _status(db_path: str) -> None:
     _require_db(db_path)
-    from eurlex_builder.storage.duckdb import DuckDBStore
+    import duckdb
 
-    store = DuckDBStore(db_path)
+    from eurlex_builder.storage.duckdb import checkpoint_summary
+
     try:
-        summary = store.get_summary()
-        print(f"Processed: {summary.get('processed', 0)}")
-        print(f"Failed:    {summary.get('failed', 0)}")
-        failed = summary.get("failed_details", {})
-        if failed:
-            print("\nFailed documents:")
-            for celex_id, error in failed.items():
-                print(f"  {celex_id}: {error}")
-    finally:
-        store.close()
+        with duckdb.connect(db_path, read_only=True) as conn:
+            summary = checkpoint_summary(conn)
+    except duckdb.Error as exc:
+        raise SystemExit(f"Cannot read checkpoints in {db_path}: {exc}") from exc
+    print(f"Processed: {summary['processed']}")
+    print(f"Failed:    {summary['failed']}")
+    if summary["failed_details"]:
+        print("\nFailed documents:")
+        for celex_id, error in summary["failed_details"].items():
+            print(f"  {celex_id}: {error}")
 
 
 def _validate(db_path: str) -> None:

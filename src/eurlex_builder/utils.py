@@ -130,23 +130,38 @@ COM_STYLE_DOC_TYPES = frozenset({"communication", "proposal", "staff working doc
 _BINDING_RE = re.compile(
     r"\s*This (?:Regulation|Decision|Directive) shall be binding in its entirety"
     r" and directly applicable in (?:all )?(?:the )?Member States\b.*",
-    re.DOTALL,
+    re.DOTALL | re.IGNORECASE,
 )
 
 # Matches "Done at <City>..." signature blocks and everything after.
 # Tolerant of OCR artifacts between city and date (e.g. "Done at Brussels^ 11 December").
-_DONE_AT_RE = re.compile(r"\s*Done at \w+\W?\s+.*$", re.DOTALL)
+_DONE_AT_RE = re.compile(
+    r"\s*(?:Done at \w+\W?\s+|DONE AT \w+[\s,]+\d).*$", re.DOTALL,
+)
 
 # Matches "For the Commission/Council/European Parliament..." signature lines.
 _SIGNATURE_RE = re.compile(
     r"\s*For the (?:Commission|Council|European Parliament)\b.*$", re.DOTALL
 )
 
-# Matches trailing OJ references like "(1) OJ L 337, ...".
-_OJ_REFS_RE = re.compile(
-    r"\s*(?:\(\s*\d+\s*\)|(?:\[\s*\d+\s*\]))\s*OJ\s+(?:No\s+)?[LC]\s+\d+.*$",
-    re.DOTALL,
+# A page break can put an OJ note in the middle of a sentence. Match the
+# citation itself, never everything from its marker to the end of the unit.
+OJ_CITATION = (
+    r"OJ\s+(?:No\s+)?[LC]?\s*\d+\s*,\s*\d{1,2}\s*\.\s*\d(?:[ \t]*\d)?\s*\.\s*"
+    r"\d{2,4}\s*,\s*p\s*\.\s*\d+(?:/ *\d+)?\s*\."
 )
+_OJ_NOTE = re.compile(r"(?<!\S)\(\s*\d+\s*\)\s*" + OJ_CITATION + r"(?=\s|$)")
+_OJ_REFS_RE = re.compile(
+    r"(?:\s*(?:\(\s*\d+\s*\)|\[\s*\d+\s*\])\s*" + OJ_CITATION + r")+$",
+)
+
+
+def strip_oj_notes(text: str) -> str:
+    """Remove only complete, numbered Official Journal notes from prose."""
+    if "OJ " not in text or not _OJ_NOTE.search(text):
+        return text.rstrip()
+    return re.sub(r"[ \t]+", " ", _OJ_NOTE.sub("", text)).strip()
+
 
 # Trailing separator lines.
 _SEPARATOR_RE = re.compile(r"\s*-{3,}\s*$")
